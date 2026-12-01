@@ -3,6 +3,8 @@
 //! except the scope ceiling, which it checks before every write.
 
 mod google;
+#[cfg(test)]
+pub use google::Sent;
 #[cfg(any(test, feature = "demo"))]
 pub mod memory;
 
@@ -75,6 +77,16 @@ impl Sheets {
         Sheets {
             inner: Inner::Memory(book),
             ceiling,
+        }
+    }
+
+    /// Every HTTP attempt sent to Google so far. Empty for a memory book, whose `calls` log
+    /// stands in.
+    #[cfg(test)]
+    pub fn sent(&self) -> Vec<google::Sent> {
+        match &self.inner {
+            Inner::Google(google) => google.sent(),
+            Inner::Memory(_) => Vec::new(),
         }
     }
 

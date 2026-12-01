@@ -172,6 +172,11 @@ impl<P: Principal> Peek<P> {
         self.sheets.service_account()
     }
 
+    #[cfg(test)]
+    fn sent(&self) -> Vec<backend::Sent> {
+        self.sheets.sent()
+    }
+
     /// Registered spreadsheets this principal may see. Agents see only `agent = "read"`.
     pub fn list(&self) -> Result<Vec<Listed>, Error> {
         let config = Config::load(&self.home)?;

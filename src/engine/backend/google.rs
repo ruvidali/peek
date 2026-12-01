@@ -30,6 +30,22 @@ pub struct Google {
     tokens: TokenSource,
     base: Url,
     backoff: Duration,
+    #[cfg(test)]
+    sent: std::sync::Mutex<Vec<Sent>>,
+}
+
+/// One HTTP attempt: the operation, when it started, Google's status (none when the
+/// transport failed), the backoff slept before it, how long it took, and the bytes of a
+/// successful body.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct Sent {
+    pub op: &'static str,
+    pub at: tokio::time::Instant,
+    pub status: Option<u16>,
+    pub waited: Duration,
+    pub took: Duration,
+    pub bytes: usize,
 }
 
 impl Google {
@@ -39,6 +55,8 @@ impl Google {
             tokens,
             base: Url::parse(API).expect("the API base is a valid URL"),
             backoff: Duration::from_secs(1),
+            #[cfg(test)]
+            sent: std::sync::Mutex::default(),
         })
     }
 
@@ -50,7 +68,14 @@ impl Google {
             tokens,
             base: Url::parse(base).unwrap(),
             backoff: Duration::from_millis(1),
+            sent: std::sync::Mutex::default(),
         }
+    }
+
+    /// Every attempt so far, retries included, in the order they finished.
+    #[cfg(test)]
+    pub fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().expect("sent lock").clone()
     }
 
     pub fn email(&self) -> &ServiceAccountEmail {
@@ -60,7 +85,7 @@ impl Google {
     pub async fn meta(&self, id: &SpreadsheetId) -> Result<Meta, Error> {
         let url = self.url(id, &[]);
         let body = self
-            .send(Scope::ReadOnly, |http| {
+            .send("meta", Scope::ReadOnly, |http| {
                 http.get(url.clone()).query(&[("fields", META_FIELDS)])
             })
             .await?;
@@ -104,7 +129,9 @@ impl Google {
         ];
         query.extend(ranges.iter().map(|r| ("ranges", r.to_string())));
         let body = self
-            .send(Scope::ReadOnly, |http| http.get(url.clone()).query(&query))
+            .send("get", Scope::ReadOnly, |http| {
+                http.get(url.clone()).query(&query)
+            })
             .await?;
         let wire: BatchWire = decode(&body)?;
         if wire.value_ranges.len() != ranges.len() {
@@ -127,7 +154,9 @@ impl Google {
         let mut query = vec![("fields", FORMAT_FIELDS.to_owned())];
         query.extend(ranges.iter().map(|r| ("ranges", r.to_string())));
         let body = self
-            .send(Scope::ReadOnly, |http| http.get(url.clone()).query(&query))
+            .send("formats", Scope::ReadOnly, |http| {
+                http.get(url.clone()).query(&query)
+            })
             .await?;
         let wire: FormatsWire = decode(&body)?;
         let mut by_tab: HashMap<String, BTreeSet<u32>> = HashMap::new();
@@ -170,7 +199,9 @@ impl Google {
         ];
         query.extend(ranges.iter().map(|r| ("ranges", r.to_string())));
         let body = self
-            .send(Scope::ReadOnly, |http| http.get(url.clone()).query(&query))
+            .send("extent", Scope::ReadOnly, |http| {
+                http.get(url.clone()).query(&query)
+            })
             .await?;
         let wire: ExtentWire = decode(&body)?;
         Ok(wire
@@ -203,7 +234,7 @@ impl Google {
                 .collect(),
         };
         let body = self
-            .send(Scope::ReadWrite, |http| {
+            .send("put", Scope::ReadWrite, |http| {
                 http.request(Method::PUT, url.clone())
                     .query(&[("valueInputOption", input), ("fields", "updatedCells")])
                     .json(&payload)
@@ -228,33 +259,59 @@ impl Google {
     /// request peek makes is a read or an idempotent `values.update`, so a retry is safe.
     async fn send(
         &self,
+        op: &'static str,
         scope: Scope,
         request: impl Fn(&reqwest::Client) -> RequestBuilder,
     ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
+        let mut waited = Duration::ZERO;
         loop {
             let token = self.tokens.bearer(scope).await?;
+            let started = tokio::time::Instant::now();
             let sent = request(&self.http)
                 .bearer_auth(token.expose_secret())
                 .send()
                 .await;
-            match sent {
-                Ok(response) if response.status().is_success() => {
-                    return Ok(net::read_capped(response, net::MAX_BODY, HOST).await?);
-                }
+            let status = sent.as_ref().ok().map(|r| r.status().as_u16());
+            let done: Option<Result<Vec<u8>, Error>> = match sent {
+                Ok(response) if response.status().is_success() => Some(
+                    net::read_capped(response, net::MAX_BODY, HOST)
+                        .await
+                        .map_err(Error::from),
+                ),
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if !(status == 429 || status >= 500) || attempt == RETRIES {
                         let body = net::read_capped(response, net::MAX_ERROR_BODY, HOST)
                             .await
                             .unwrap_or_default();
-                        return Err(self.refusal(status, &body));
+                        Some(Err(self.refusal(status, &body)))
+                    } else {
+                        None
                     }
                 }
-                Err(e) if attempt < RETRIES && (e.is_timeout() || e.is_connect()) => {}
-                Err(e) => return Err(NetError::from_reqwest(HOST, &e).into()),
+                Err(e) if attempt < RETRIES && (e.is_timeout() || e.is_connect()) => None,
+                Err(e) => Some(Err(NetError::from_reqwest(HOST, &e).into())),
+            };
+            #[cfg(test)]
+            self.sent.lock().expect("sent lock").push(Sent {
+                op,
+                at: started,
+                status,
+                waited,
+                took: started.elapsed(),
+                bytes: match &done {
+                    Some(Ok(body)) => body.len(),
+                    _ => 0,
+                },
+            });
+            #[cfg(not(test))]
+            let _ = (op, status, started, waited);
+            if let Some(done) = done {
+                return done;
             }
-            tokio::time::sleep(self.delay(attempt)).await;
+            waited = self.delay(attempt);
+            tokio::time::sleep(waited).await;
             attempt += 1;
         }
     }

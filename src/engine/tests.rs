@@ -943,24 +943,39 @@ async fn live_describe_and_count_agree_on_a_real_sheet() {
     let key = crate::auth::load(&crate::auth::key_path(&home)).unwrap();
     let human = Peek::connect(home, key, Human::for_test()).unwrap();
     let live = sheet(&sheet_id);
+    let origin = tokio::time::Instant::now();
+    let mut seen = 0;
+    let mut cost = |label: &str| {
+        let sent = human.sent();
+        print_cost(label, &sent[seen..], origin);
+        seen = sent.len();
+    };
     let book = human.describe(&live).await.unwrap();
+    cost("describe");
     eprintln!("\"{}\": {} tabs", book.title, book.tabs.len());
     for tab in &book.tabs {
         let names: Vec<_> = tab.columns.iter().map(|c| c.name.as_str()).collect();
-        eprintln!("  {}: {:?}, columns {names:?}", tab.title, tab.data_rows);
+        eprintln!(
+            "  {}: {:?}, grid {}x{}, columns {names:?}",
+            tab.title, tab.data_rows, tab.grid.rows, tab.grid.cols
+        );
         let count = |group_by: Vec<ColumnName>| Query {
             tab: tab.title.clone(),
             filters: vec![],
             shape: Shape::Count { group_by },
         };
-        let Ok(QueryResult::Count(bare)) = human.query(&live, count(vec![])).await else {
+        let bare = human.query(&live, count(vec![])).await;
+        cost("bare count");
+        let Ok(QueryResult::Count(bare)) = bare else {
             panic!("a bare count of {}", tab.title)
         };
         if let RowCount::Exact(n) = tab.data_rows {
             assert_eq!(bare.total, n, "{}: count() matches describe", tab.title);
         }
         for column in &tab.columns {
-            match human.query(&live, count(vec![column.name.clone()])).await {
+            let grouped = human.query(&live, count(vec![column.name.clone()])).await;
+            cost(&format!("count by {}", column.name));
+            match grouped {
                 Ok(QueryResult::Count(grouped)) => assert_eq!(
                     grouped.total, bare.total,
                     "{}: grouping by {} keeps every row",
@@ -970,6 +985,29 @@ async fn live_describe_and_count_agree_on_a_real_sheet() {
                 other => panic!("{}: {other:?}", column.name),
             }
         }
+    }
+}
+
+/// One step's Google requests: how many, how many were refused, the bytes received, and, when
+/// any was refused, every attempt with its start time since `origin`.
+fn print_cost(label: &str, sent: &[backend::Sent], origin: tokio::time::Instant) {
+    let refused = sent.iter().filter(|s| s.status != Some(200)).count();
+    let kib = sent.iter().map(|s| s.bytes).sum::<usize>() >> 10;
+    let ops: Vec<_> = sent.iter().map(|s| s.op).collect();
+    let start = sent.first().map_or(0.0, |s| (s.at - origin).as_secs_f64());
+    eprintln!(
+        "    +{start:>5.1}s {label}: {} requests {ops:?}, {refused} refused, {kib} KiB",
+        sent.len()
+    );
+    for s in sent.iter().filter(|_| refused > 0) {
+        eprintln!(
+            "      +{:>5.1}s {} {:?} after {:.1?} backoff, took {:.1?}",
+            (s.at - origin).as_secs_f64(),
+            s.op,
+            s.status,
+            s.waited,
+            s.took
+        );
     }
 }
 
