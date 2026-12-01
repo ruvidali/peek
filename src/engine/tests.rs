@@ -472,3 +472,151 @@ async fn an_agent_process_cannot_write_even_through_the_backend() {
     );
     assert_eq!(f.book.calls(), ["put 'Accounts'!A2"]);
 }
+
+fn at(a1: &str) -> CellRef {
+    CellRef::parse(a1).unwrap()
+}
+
+fn cells(rows: &[&[Cell]]) -> model::Block {
+    model::Block::from_rows(rows.iter().map(|r| r.to_vec()).collect()).unwrap()
+}
+
+fn puts(book: &Book) -> usize {
+    book.calls().iter().filter(|c| c.starts_with("put")).count()
+}
+
+#[tokio::test]
+async fn a_human_edit_shows_its_diff_then_applies_once() {
+    let f = Fixture::new();
+    let human = f.human();
+    let edit = Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("B3"),
+        values: cells(&[&[Cell::Number(5.0)]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    assert_eq!(
+        p.diff(),
+        [CellDiff {
+            at: at("B3"),
+            before: Cell::Number(0.0),
+            after: Cell::Number(5.0)
+        }]
+    );
+    assert_eq!(puts(&f.book), 0, "propose writes nothing");
+    assert_eq!(
+        human.apply(&p).await.unwrap(),
+        ApplyOutcome::Applied { cells: 1 }
+    );
+    assert_eq!(
+        f.book.cell(&id(ID), "Accounts", at("B3")),
+        Cell::Number(5.0)
+    );
+    assert_eq!(human.apply(&p).await.unwrap(), ApplyOutcome::AlreadyApplied);
+    assert_eq!(
+        puts(&f.book),
+        1,
+        "a replayed apply converges without writing"
+    );
+}
+
+#[tokio::test]
+async fn apply_is_stale_when_the_cell_changed_after_the_proposal() {
+    let f = Fixture::new();
+    let human = f.human();
+    let edit = Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("B2"),
+        values: cells(&[&[Cell::Number(5.0)]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    f.book.set(&id(ID), "Accounts", at("B2"), Cell::Number(6.0));
+    let outcome = human.apply(&p).await.unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Stale {
+            current: cells(&[&[Cell::Number(6.0)]])
+        }
+    );
+    assert_eq!(puts(&f.book), 0);
+    assert_eq!(
+        f.book.cell(&id(ID), "Accounts", at("B2")),
+        Cell::Number(6.0)
+    );
+}
+
+#[tokio::test]
+async fn an_append_lands_below_the_data_and_never_twice() {
+    let f = Fixture::new();
+    let human = f.human();
+    let row = || cells(&[&[Cell::from("Retail"), Cell::Number(7.0), Cell::from("Open")]]);
+    let append = || Edit::Append {
+        tab: TabTitle::new("Accounts"),
+        rows: row(),
+    };
+    let p = human.propose(&sheet("accounts"), append()).await.unwrap();
+    assert_eq!(p.target().to_string(), "'Accounts'!A8:C8");
+    assert!(p.diff().iter().all(|d| d.before == Cell::Empty));
+    assert_eq!(
+        human.apply(&p).await.unwrap(),
+        ApplyOutcome::Applied { cells: 3 }
+    );
+    assert_eq!(human.apply(&p).await.unwrap(), ApplyOutcome::AlreadyApplied);
+    assert_eq!(
+        f.book.cell(&id(ID), "Accounts", at("B8")),
+        Cell::Number(7.0)
+    );
+    assert_eq!(
+        f.book.cell(&id(ID), "Accounts", at("A9")),
+        Cell::Empty,
+        "the replay did not append again"
+    );
+    let next = human.propose(&sheet("accounts"), append()).await.unwrap();
+    assert_eq!(next.target().to_string(), "'Accounts'!A9:C9");
+    assert_ne!(next.id(), p.id());
+}
+
+#[tokio::test]
+async fn apply_follows_a_tab_renamed_after_the_proposal() {
+    let f = Fixture::new();
+    let human = f.human();
+    let edit = Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("C2"),
+        values: cells(&[&[Cell::from("Closed")]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    f.book.rename(&id(ID), "Accounts", "Ledger");
+    assert_eq!(
+        human.apply(&p).await.unwrap(),
+        ApplyOutcome::Applied { cells: 1 }
+    );
+    assert_eq!(
+        f.book.cell(&id(ID), "Ledger", at("C2")),
+        Cell::from("Closed")
+    );
+}
+
+#[tokio::test]
+async fn an_edit_past_the_grid_is_refused_before_any_write() {
+    let f = Fixture::new();
+    let full = rows(&[
+        &[Cell::from("Qty")],
+        &[Cell::Number(1.0)],
+        &[Cell::Number(2.0)],
+    ]);
+    let book =
+        Arc::new(Book::new().with_grid(&id(ID), "Orders", full, GridSize { rows: 3, cols: 1 }));
+    let human = Peek::with_memory(Home::at(f.dir.path()), book.clone(), Human::for_test());
+    let append = Edit::Append {
+        tab: TabTitle::new("Orders"),
+        rows: cells(&[&[Cell::Number(3.0)]]),
+    };
+    let err = human.propose(&sheet(ID), append).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "1x1 cells at A4 on \"Orders\" reaches past the tab's grid of 3 rows by 1 columns. \
+         Add rows or columns in Sheets first"
+    );
+    assert_eq!(puts(&book), 0);
+}

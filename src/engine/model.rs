@@ -208,6 +208,12 @@ pub struct CellRef {
     pub col: Col,
 }
 
+impl fmt::Display for CellRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&a1::cell(*self))
+    }
+}
+
 impl CellRef {
     /// `B2` is `CellRef { row: Row(1), col: Col(1) }`. No tab part.
     pub fn parse(s: &str) -> Result<Self, ParseError> {

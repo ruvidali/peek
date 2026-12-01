@@ -76,6 +76,23 @@ impl Book {
         tab.write(at.row.0, at.col.0, value);
     }
 
+    pub fn cell(&self, id: &SpreadsheetId, tab: &str, at: CellRef) -> Cell {
+        let mut sheets = self.sheets.lock().expect("book lock");
+        let tab = find(&mut sheets, id, tab).expect("test tab exists");
+        tab.cells
+            .get(&(at.row.0, at.col.0))
+            .cloned()
+            .unwrap_or(Cell::Empty)
+    }
+
+    pub fn rename(&self, id: &SpreadsheetId, from: &str, to: &str) {
+        let mut sheets = self.sheets.lock().expect("book lock");
+        find(&mut sheets, id, from)
+            .expect("test tab exists")
+            .meta
+            .title = TabTitle::new(to);
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("calls lock").clone()
     }

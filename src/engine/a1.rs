@@ -17,7 +17,7 @@ pub fn format(range: &Range) -> String {
     out
 }
 
-fn cell(at: CellRef) -> String {
+pub fn cell(at: CellRef) -> String {
     format!("{}{}", col_letters(at.col), at.row.number())
 }
 

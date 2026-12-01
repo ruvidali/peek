@@ -6,6 +6,7 @@
 
 mod a1;
 mod backend;
+mod change;
 mod digest;
 mod error;
 mod gate;
@@ -15,6 +16,12 @@ mod query;
 #[cfg(test)]
 mod tests;
 
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "the TUI's confirm modal renders these next")
+)]
+pub use change::CellDiff;
+pub use change::{Edit, Proposal};
 pub use error::Error;
 pub use gate::BlockReason;
 #[cfg_attr(
@@ -31,10 +38,11 @@ pub use query::{Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, 
 use crate::auth::ServiceAccountEmail;
 use crate::config::{Config, Grant, Home, SheetEntry};
 use backend::{Sheets, TabMeta, Values};
+use change::Check;
 use error::Hint;
 use gate::ColumnGate;
 use model::{
-    Alias, Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Range, Rect, Row, RowCount,
+    Alias, Block, Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Range, Rect, Row, RowCount,
     SpreadsheetId, SpreadsheetRef, TabId, TabTitle,
 };
 use principal::PrincipalKind;
@@ -85,6 +93,20 @@ pub enum ColumnAccess {
     Open(ColumnKind),
     /// The caller sees the name and nothing else.
     Blocked(BlockReason),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApplyOutcome {
+    Applied {
+        cells: u32,
+    },
+    /// The target already held the proposal's `after`, so nothing was written.
+    AlreadyApplied,
+    /// The target changed after the proposal, so nothing was written. `current` is what is
+    /// there now, to propose against.
+    Stale {
+        current: Block,
+    },
 }
 
 /// What this principal may do with one resolved spreadsheet. An agent's access carries its
@@ -221,6 +243,96 @@ impl<P: Principal> Peek<P> {
                     .find(|s| s.id == id)
                     .ok_or(Error::Unavailable)?;
                 Ok((id, Access::Agent(entry.clone())))
+            }
+        }
+    }
+}
+
+impl Peek<Human> {
+    /// Reads the target and returns the exact before and after of every cell. Writes nothing.
+    pub async fn propose(&self, sheet: &SpreadsheetRef, edit: Edit) -> Result<Proposal, Error> {
+        let (id, _) = self.resolve(sheet)?;
+        let tab = find_tab(self.sheets.meta(&id).await?.tabs, edit.tab())?;
+        let (at, after) = match edit {
+            Edit::Update { at, values, .. } => (at, values),
+            // A positional write below the data, so a retry finds its own rows already there
+            // instead of appending them twice.
+            Edit::Append { rows, .. } => {
+                let data = match top_rows(&tab, tab.grid.rows) {
+                    Some(all) => self
+                        .sheets
+                        .get(&id, &[all])
+                        .await?
+                        .pop()
+                        .unwrap_or_default(),
+                    None => Values::new(),
+                };
+                (
+                    CellRef {
+                        row: Row(data.len() as u32),
+                        col: Col(0),
+                    },
+                    rows,
+                )
+            }
+        };
+        let target = Rect::new(at, after.height(), after.width())
+            .filter(|rect| tab.grid.contains(rect))
+            .map(|rect| Range {
+                tab: tab.title.clone(),
+                rect,
+            })
+            .ok_or_else(|| Error::OutsideGrid {
+                range: format!(
+                    "{}x{} cells at {at} on \"{}\"",
+                    after.height(),
+                    after.width(),
+                    tab.title
+                ),
+                grid: tab.grid,
+            })?;
+        let current = self
+            .sheets
+            .get(&id, std::slice::from_ref(&target))
+            .await?
+            .pop()
+            .unwrap_or_default();
+        Ok(Proposal::new(id, tab.id, target, &current, after))
+    }
+
+    /// Writes only while the target still holds the proposal's `before`. Safe to repeat: a
+    /// second call finds `after` in place and writes nothing. Sheets has no conditional write,
+    /// so an edit landing between this re-read and the write is still overwritten.
+    pub async fn apply(&self, proposal: &Proposal) -> Result<ApplyOutcome, Error> {
+        let id = proposal.spreadsheet();
+        let tabs = self.sheets.meta(id).await?.tabs;
+        let wanted = &proposal.target().tab;
+        let hint = Hint::new(wanted.as_str(), tabs.iter().map(|t| t.title.as_str()));
+        // By id, not title, so a tab renamed since the proposal still gets the write.
+        let tab = tabs
+            .into_iter()
+            .find(|t| t.id == proposal.tab_id())
+            .ok_or_else(|| Error::TabNotFound {
+                tab: wanted.clone(),
+                hint,
+            })?;
+        let target = Range {
+            tab: tab.title,
+            rect: proposal.target().rect,
+        };
+        let rows = self
+            .sheets
+            .get(id, std::slice::from_ref(&target))
+            .await?
+            .pop()
+            .unwrap_or_default();
+        let current = Block::padded(&rows, &target.rect);
+        match proposal.check(&current) {
+            Check::AlreadyApplied => Ok(ApplyOutcome::AlreadyApplied),
+            Check::Stale => Ok(ApplyOutcome::Stale { current }),
+            Check::Write => {
+                let cells = self.sheets.put(id, &target, proposal.after()).await?;
+                Ok(ApplyOutcome::Applied { cells })
             }
         }
     }
