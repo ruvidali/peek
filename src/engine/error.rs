@@ -1,8 +1,9 @@
 use super::gate::BlockReason;
 use super::model::{Alias, ColumnName, GridSize, TabTitle};
 use super::query::OpName;
-use crate::auth::ServiceAccountEmail;
+use crate::auth::{AuthError, ServiceAccountEmail};
 use crate::config::ConfigError;
+use crate::net::NetError;
 
 /// Every variant renders to one line that names the fix, because the reader is often an agent
 /// that can only act on what the message says.
@@ -52,8 +53,35 @@ pub enum Error {
     OutsideGrid { range: String, grid: GridSize },
     #[error("this process holds a read-only scope and cannot write")]
     ReadOnly,
+    #[error(
+        "the Google Sheets API is disabled in the service account's Cloud project. Enable it \
+         under APIs & Services > Library > Google Sheets API, wait a minute, then retry"
+    )]
+    ApiDisabled,
+    /// `code` is Google's `error.status`, such as `RESOURCE_EXHAUSTED`. The message is dropped,
+    /// because it can quote the request.
+    #[error("Google Sheets answered {status}{}. {}", if code.is_empty() { String::new() } else { format!(" {code}") }, api_hint(*status))]
+    Api { status: u16, code: String },
+    #[error(
+        "Google Sheets sent a response peek could not read; retry, and report it if it persists"
+    )]
+    BadResponse,
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error(transparent)]
+    Net(#[from] NetError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+}
+
+fn api_hint(status: u16) -> &'static str {
+    match status {
+        429 => "The read quota is spent (about 60 requests a minute). Wait a minute, then retry",
+        500.. => "Google is having trouble. Retry shortly",
+        401 => "The access token was refused. Retry, and re-import the key if it persists",
+        400 => "Google refused the request. If a tab was just renamed or resized, retry",
+        _ => "Retry, and check the spreadsheet in the browser",
+    }
 }
 
 const NO_HEADERS: &str = "Row 1 of this tab has no headers.";

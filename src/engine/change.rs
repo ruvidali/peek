@@ -3,7 +3,9 @@
 //! facade does the reads and the write.
 
 use super::digest::{self, Digest};
-use super::model::{Block, Cell, CellRef, Col, Range, Row, SpreadsheetId, TabId, TabTitle};
+use super::model::{
+    Block, Cell, CellRef, Col, Formula, Range, Row, SpreadsheetId, TabId, TabTitle, WriteMode,
+};
 use std::fmt;
 
 #[derive(Clone, Debug)]
@@ -16,12 +18,19 @@ pub enum Edit {
     },
     /// Write `rows` from column A of the first row below the data.
     Append { tab: TabTitle, rows: Block },
+    /// One formula, written USER_ENTERED so Sheets evaluates it. Its own single-cell variant,
+    /// so a raw value and a formula never share a write.
+    Formula {
+        tab: TabTitle,
+        at: CellRef,
+        formula: Formula,
+    },
 }
 
 impl Edit {
     pub fn tab(&self) -> &TabTitle {
         match self {
-            Edit::Update { tab, .. } | Edit::Append { tab, .. } => tab,
+            Edit::Update { tab, .. } | Edit::Append { tab, .. } | Edit::Formula { tab, .. } => tab,
         }
     }
 }
@@ -46,6 +55,7 @@ pub struct Proposal {
     target: Range,
     before: Block,
     after: Block,
+    mode: WriteMode,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,18 +76,20 @@ pub enum Check {
 }
 
 impl Proposal {
-    /// `target` has `after`'s shape. `current` is what the backend returned for it.
+    /// `target` has `after`'s shape. `current` is what a formula-rendered read returned for it.
     pub fn new(
         spreadsheet: SpreadsheetId,
         tab_id: TabId,
         target: Range,
         current: &[Vec<Cell>],
         after: Block,
+        mode: WriteMode,
     ) -> Self {
         let before = Block::padded(current, &target.rect);
         let mut d = Digest::new("peek change");
         let at = target.rect.top_left();
         d.bytes(spreadsheet.to_string().as_bytes())
+            .u32(u32::from(mode == WriteMode::UserEntered))
             .u32(tab_id.0 as u32)
             .u32(at.row.0)
             .u32(at.col.0)
@@ -93,6 +105,7 @@ impl Proposal {
             target,
             before,
             after,
+            mode,
         }
     }
 
@@ -114,6 +127,10 @@ impl Proposal {
 
     pub fn after(&self) -> &Block {
         &self.after
+    }
+
+    pub fn mode(&self) -> WriteMode {
+        self.mode
     }
 
     /// The cells whose value changes. Unchanged cells in the target are left out.
@@ -185,6 +202,7 @@ mod tests {
             },
             &current,
             after,
+            WriteMode::Raw,
         )
     }
 

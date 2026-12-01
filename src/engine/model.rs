@@ -340,6 +340,12 @@ impl Block {
         if rows.iter().any(|r| r.len() != width) {
             return Err(ParseError::Ragged);
         }
+        // JSON has no NaN or infinity: serialized, they become `null`, which Sheets reads as
+        // "leave this cell unchanged".
+        let finite = |c: &Cell| !matches!(c, Cell::Number(n) if !n.is_finite());
+        if !rows.iter().flatten().all(finite) {
+            return Err(ParseError::NotFinite);
+        }
         let (Ok(height), Ok(width)) = (u32::try_from(rows.len()), u32::try_from(width)) else {
             return Err(ParseError::BlockTooLarge);
         };
@@ -385,6 +391,38 @@ impl Block {
 
     pub fn cell_count(&self) -> usize {
         self.cells.len()
+    }
+}
+
+/// How Sheets reads a written value. `Raw` stores it as typed, so "=SUM(A1)" lands as text.
+/// `UserEntered` parses it as if typed into the UI, which evaluates formulas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteMode {
+    Raw,
+    UserEntered,
+}
+
+/// A formula a human typed: text that starts with `=`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formula(String);
+
+impl Formula {
+    pub fn parse(s: &str) -> Result<Self, ParseError> {
+        let s = s.trim();
+        if s.len() > 1 && s.starts_with('=') {
+            Ok(Formula(s.to_owned()))
+        } else {
+            Err(ParseError::Formula(s.to_owned()))
+        }
+    }
+
+    /// The one cell a formula edit writes, as a `FORMULA` read returns it once in place.
+    pub fn into_block(self) -> Block {
+        Block {
+            height: 1,
+            width: 1,
+            cells: vec![Cell::Text(self.0)],
+        }
     }
 }
 
@@ -451,6 +489,10 @@ pub enum ParseError {
     EmptyBlock,
     #[error("block is larger than a sheet can hold")]
     BlockTooLarge,
+    #[error("numbers must be finite")]
+    NotFinite,
+    #[error("not a formula: {0:?}. A formula starts with =")]
+    Formula(String),
     #[error("malformed cursor; pass next_cursor back unchanged, or re-run without one")]
     Cursor,
 }
@@ -507,6 +549,14 @@ mod tests {
             Block::from_rows(vec![vec![1.0.into(), 2.0.into()], vec![3.0.into()]]),
             Err(ParseError::Ragged)
         );
+        assert_eq!(
+            Block::from_rows(vec![vec![f64::NAN.into()]]),
+            Err(ParseError::NotFinite)
+        );
+        assert_eq!(
+            Block::from_rows(vec![vec![f64::INFINITY.into()]]),
+            Err(ParseError::NotFinite)
+        );
         let b = Block::from_rows(vec![
             vec!["a".into(), Cell::Empty],
             vec![true.into(), 4.0.into()],
@@ -517,6 +567,14 @@ mod tests {
             b.rows().nth(1).unwrap(),
             &[Cell::Bool(true), Cell::Number(4.0)]
         );
+    }
+
+    #[test]
+    fn a_formula_starts_with_equals() {
+        assert!(Formula::parse(" =SUM(A1:A3) ").is_ok());
+        for bad in ["SUM(A1)", "=", "", "'=x"] {
+            assert!(Formula::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

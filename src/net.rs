@@ -5,10 +5,6 @@
 use std::time::Duration;
 
 /// Large enough for a few whole columns of a 166,000-row tab.
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the auth CLI calls this in a later commit")
-)]
 pub const MAX_BODY: usize = 256 << 20;
 /// Google's error bodies are a few hundred bytes. Anything longer is cut, never echoed.
 pub const MAX_ERROR_BODY: usize = 16 << 10;

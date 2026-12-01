@@ -36,14 +36,15 @@ pub use principal::{Agent, Human, Principal};
 pub use query::{Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, Scalar, Shape};
 
 use crate::auth::ServiceAccountEmail;
+use crate::auth::{ServiceAccountKey, TokenSource};
 use crate::config::{Config, Grant, Home, SheetEntry};
-use backend::{Sheets, TabMeta, Values};
+use backend::{Render, Sheets, TabMeta, Values};
 use change::Check;
 use error::Hint;
 use gate::ColumnGate;
 use model::{
     Alias, Block, Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Range, Rect, Row, RowCount,
-    SpreadsheetId, SpreadsheetRef, TabId, TabTitle,
+    SpreadsheetId, SpreadsheetRef, TabId, TabTitle, WriteMode,
 };
 use principal::PrincipalKind;
 use query::{Plan, TabSnapshot};
@@ -126,6 +127,19 @@ impl Access {
 }
 
 impl<P: Principal> Peek<P> {
+    /// Google Sheets as `key`, with tokens no wider than this principal's ceiling.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "the CLI calls this in a later commit")
+    )]
+    pub fn connect(home: Home, key: ServiceAccountKey, principal: P) -> Result<Self, Error> {
+        Ok(Peek {
+            home,
+            sheets: Sheets::google(TokenSource::new(key, P::CEILING)?)?,
+            _principal: principal,
+        })
+    }
+
     #[cfg(test)]
     fn with_memory(home: Home, book: std::sync::Arc<backend::memory::Book>, principal: P) -> Self {
         Peek {
@@ -163,7 +177,11 @@ impl<P: Principal> Peek<P> {
             .map(|t| top_rows(t, SCAN_ROWS + 1))
             .collect();
         let ranges: Vec<Range> = windows.iter().flatten().cloned().collect();
-        let mut values = self.sheets.get(&id, &ranges).await?.into_iter();
+        let mut values = self
+            .sheets
+            .get(&id, &ranges, Render::Values)
+            .await?
+            .into_iter();
         let tabs = meta
             .tabs
             .into_iter()
@@ -193,7 +211,7 @@ impl<P: Principal> Peek<P> {
         let head = match top_rows(&tab, gate::SNIFF_CELLS as u32 + 1) {
             Some(window) => self
                 .sheets
-                .get(&id, &[window])
+                .get(&id, &[window], Render::Values)
                 .await?
                 .pop()
                 .unwrap_or_default(),
@@ -207,7 +225,9 @@ impl<P: Principal> Peek<P> {
             .map(|c| column_below_header(&tab, c.col()))
             .collect();
         let loaded = match ranges {
-            Some(ranges) if !ranges.is_empty() => self.sheets.get(&id, &ranges).await?,
+            Some(ranges) if !ranges.is_empty() => {
+                self.sheets.get(&id, &ranges, Render::Values).await?
+            }
             _ => vec![Values::new(); plan.columns().len()],
         };
         let columns: Vec<_> = plan
@@ -282,27 +302,22 @@ impl Peek<Human> {
     pub async fn propose(&self, sheet: &SpreadsheetRef, edit: Edit) -> Result<Proposal, Error> {
         let (id, _) = self.resolve(sheet)?;
         let tab = find_tab(self.sheets.meta(&id).await?.tabs, edit.tab())?;
-        let (at, after) = match edit {
-            Edit::Update { at, values, .. } => (at, values),
+        let (at, after, mode) = match edit {
+            Edit::Update { at, values, .. } => (at, values, WriteMode::Raw),
+            Edit::Formula { at, formula, .. } => (at, formula.into_block(), WriteMode::UserEntered),
             // A positional write below the data, so a retry finds its own rows already there
-            // instead of appending them twice.
+            // instead of appending them twice. Past the grid it is refused rather than grown
+            // with `appendDimension`, which a retry would repeat.
             Edit::Append { rows, .. } => {
-                let data = match top_rows(&tab, tab.grid.rows) {
-                    Some(all) => self
-                        .sheets
-                        .get(&id, &[all])
-                        .await?
-                        .pop()
-                        .unwrap_or_default(),
-                    None => Values::new(),
+                let filled = match top_rows(&tab, tab.grid.rows) {
+                    Some(all) => self.sheets.extent(&id, &all).await?,
+                    None => 0,
                 };
-                (
-                    CellRef {
-                        row: Row(data.len() as u32),
-                        col: Col(0),
-                    },
-                    rows,
-                )
+                let at = CellRef {
+                    row: Row(filled),
+                    col: Col(0),
+                };
+                (at, rows, WriteMode::Raw)
             }
         };
         let target = Rect::new(at, after.height(), after.width())
@@ -322,11 +337,11 @@ impl Peek<Human> {
             })?;
         let current = self
             .sheets
-            .get(&id, std::slice::from_ref(&target))
+            .get(&id, std::slice::from_ref(&target), Render::Formulas)
             .await?
             .pop()
             .unwrap_or_default();
-        Ok(Proposal::new(id, tab.id, target, &current, after))
+        Ok(Proposal::new(id, tab.id, target, &current, after, mode))
     }
 
     /// Writes only while the target still holds the proposal's `before`. Safe to repeat: a
@@ -351,7 +366,7 @@ impl Peek<Human> {
         };
         let rows = self
             .sheets
-            .get(id, std::slice::from_ref(&target))
+            .get(id, std::slice::from_ref(&target), Render::Formulas)
             .await?
             .pop()
             .unwrap_or_default();
@@ -360,7 +375,10 @@ impl Peek<Human> {
             Check::AlreadyApplied => Ok(ApplyOutcome::AlreadyApplied),
             Check::Stale => Ok(ApplyOutcome::Stale { current }),
             Check::Write => {
-                let cells = self.sheets.put(id, &target, proposal.after()).await?;
+                let cells = self
+                    .sheets
+                    .put(id, &target, proposal.after(), proposal.mode())
+                    .await?;
                 Ok(ApplyOutcome::Applied { cells })
             }
         }

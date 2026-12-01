@@ -461,14 +461,17 @@ async fn an_agent_process_cannot_write_even_through_the_backend() {
     let block = model::Block::from_rows(vec![vec![Cell::from("x")]]).unwrap();
     let agent = f.agent();
     assert!(matches!(
-        agent.sheets.put(&id(ID), &target, &block).await,
+        agent
+            .sheets
+            .put(&id(ID), &target, &block, model::WriteMode::Raw)
+            .await,
         Err(Error::ReadOnly)
     ));
     assert!(f.book.calls().is_empty());
     assert_eq!(
         f.human()
             .sheets
-            .put(&id(ID), &target, &block)
+            .put(&id(ID), &target, &block, model::WriteMode::Raw)
             .await
             .unwrap(),
         1
@@ -670,4 +673,36 @@ async fn every_count_ranges_over_the_tabs_full_data_extent() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_formula_edit_is_written_user_entered_and_applies_once() {
+    let f = Fixture::new();
+    let human = f.human();
+    let edit = Edit::Formula {
+        tab: TabTitle::new("Accounts"),
+        at: at("G2"),
+        formula: model::Formula::parse("=B2*2").unwrap(),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    assert_eq!(
+        p.diff(),
+        [CellDiff {
+            at: at("G2"),
+            before: Cell::Empty,
+            after: Cell::from("=B2*2")
+        }]
+    );
+    assert_eq!(
+        human.apply(&p).await.unwrap(),
+        ApplyOutcome::Applied { cells: 1 }
+    );
+    assert_eq!(human.apply(&p).await.unwrap(), ApplyOutcome::AlreadyApplied);
+    let puts: Vec<_> = f
+        .book
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("put"))
+        .collect();
+    assert_eq!(puts, ["put user-entered 'Accounts'!G2"]);
 }

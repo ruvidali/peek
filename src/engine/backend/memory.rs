@@ -5,7 +5,9 @@
 use super::{Meta, TabMeta, Values};
 use crate::auth::ServiceAccountEmail;
 use crate::engine::error::{Error, Hint};
-use crate::engine::model::{Block, Cell, CellRef, GridSize, Range, SpreadsheetId, TabId, TabTitle};
+use crate::engine::model::{
+    Block, Cell, CellRef, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -155,8 +157,19 @@ impl Book {
         Ok(last.unwrap_or(0))
     }
 
-    pub fn put(&self, id: &SpreadsheetId, range: &Range, block: &Block) -> Result<u32, Error> {
-        self.record(format!("put {range}"));
+    /// Stores what was sent as is. A formula is kept as its text, which is what a
+    /// formula-rendered read of the cell returns.
+    pub fn put(
+        &self,
+        id: &SpreadsheetId,
+        range: &Range,
+        block: &Block,
+        mode: WriteMode,
+    ) -> Result<u32, Error> {
+        self.record(match mode {
+            WriteMode::Raw => format!("put {range}"),
+            WriteMode::UserEntered => format!("put user-entered {range}"),
+        });
         let mut sheets = self.sheets.lock().expect("book lock");
         let tab = self.tab_for(&mut sheets, id, range)?;
         let at = range.rect.top_left();

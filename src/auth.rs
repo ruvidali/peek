@@ -328,12 +328,12 @@ impl TokenSource {
         }
     }
 
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "the auth CLI calls this in a later commit")
-    )]
     pub fn email(&self) -> &ServiceAccountEmail {
         &self.key.email
+    }
+
+    pub fn ceiling(&self) -> Scope {
+        self.ceiling
     }
 
     pub async fn bearer(&self, scope: Scope) -> Result<SecretString, AuthError> {
