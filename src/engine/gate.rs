@@ -60,12 +60,19 @@ pub struct ColumnGate {
 
 impl ColumnGate {
     /// `sample` is the data rows below the header, in sheet order, for the email sniff.
-    pub fn for_agent(header: &[Cell], sample: &[Vec<Cell>], sheet: &SheetEntry) -> Self {
+    /// `sheet` is the registry entry, whose column lists override the built-in rules. An
+    /// unregistered sheet has none.
+    pub fn for_agent(header: &[Cell], sample: &[Vec<Cell>], sheet: Option<&SheetEntry>) -> Self {
+        let lists = |pick: fn(&SheetEntry) -> &[ColumnName]| sheet.map_or(&[][..], pick);
+        let (blocked, unblocked) = (
+            lists(|s| &s.blocked_columns),
+            lists(|s| &s.unblocked_columns),
+        );
         Self::build(header, |name, col| {
             let listed = |list: &[ColumnName]| list.iter().any(|n| n.matches(name.as_str()));
-            if listed(&sheet.blocked_columns) {
+            if listed(blocked) {
                 Some(BlockReason::Configured)
-            } else if listed(&sheet.unblocked_columns) {
+            } else if listed(unblocked) {
                 None
             } else if is_contact_header(name.as_str()) {
                 Some(BlockReason::ContactHeader)
@@ -258,7 +265,7 @@ mod tests {
     }
 
     fn agent_gate(names: &[&str], sample: &[Vec<Cell>], rules: &SheetEntry) -> ColumnGate {
-        ColumnGate::for_agent(&header(names), sample, rules)
+        ColumnGate::for_agent(&header(names), sample, Some(rules))
     }
 
     fn blocked(name: &str) -> Option<BlockReason> {

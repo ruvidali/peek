@@ -69,10 +69,6 @@ impl fmt::Display for ServiceAccountEmail {
 
 /// `$PEEK_CREDENTIALS`, else `service-account.json` in peek's home. `GOOGLE_APPLICATION_CREDENTIALS`
 /// is ignored on purpose, so a broader key set up for another tool is never picked up.
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the auth CLI calls this in a later commit")
-)]
 pub fn key_path(home: &Home) -> PathBuf {
     std::env::var_os("PEEK_CREDENTIALS")
         .map(PathBuf::from)
@@ -179,10 +175,6 @@ pub fn load(path: &Path) -> Result<ServiceAccountKey, AuthError> {
 /// Validates the key at `source`, proves it by minting a read token, then installs it at
 /// `dest`. The copy is created at 0600 under a temporary name and renamed into place, so the
 /// key is never readable by others, even briefly.
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "the auth CLI calls this in a later commit")
-)]
 pub async fn import(
     source: &Path,
     dest: &Path,

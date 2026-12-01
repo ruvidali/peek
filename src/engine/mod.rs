@@ -99,8 +99,13 @@ pub struct ColumnInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnAccess {
     Open(ColumnKind),
-    /// The caller sees the name and nothing else.
+    /// An agent asked: it sees the name and nothing else.
     Blocked(BlockReason),
+    /// A human asked: the column is readable here, and agents would see only its name.
+    AgentsBlocked {
+        kind: ColumnKind,
+        reason: BlockReason,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,27 +123,34 @@ pub enum ApplyOutcome {
 }
 
 /// What this principal may do with one resolved spreadsheet. An agent's access carries its
-/// registry entry, because agents reach only registered sheets.
+/// registry entry, because agents reach only registered sheets. A human may also open sheets
+/// that were never registered.
 enum Access {
     Agent(SheetEntry),
-    Human,
+    Human(Option<SheetEntry>),
 }
 
 impl Access {
+    /// The gate this principal's queries pass through.
     fn gate(&self, header: &[Cell], sample: &[Vec<Cell>]) -> ColumnGate {
         match self {
-            Access::Agent(sheet) => ColumnGate::for_agent(header, sample, sheet),
-            Access::Human => ColumnGate::for_human(header),
+            Access::Agent(_) => self.agent_view(header, sample),
+            Access::Human(_) => ColumnGate::for_human(header),
         }
+    }
+
+    /// The columns as an agent would see them, whoever is asking.
+    fn agent_view(&self, header: &[Cell], sample: &[Vec<Cell>]) -> ColumnGate {
+        let entry = match self {
+            Access::Agent(entry) => Some(entry),
+            Access::Human(entry) => entry.as_ref(),
+        };
+        ColumnGate::for_agent(header, sample, entry)
     }
 }
 
 impl<P: Principal> Peek<P> {
     /// Google Sheets as `key`, with tokens no wider than this principal's ceiling.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "the CLI calls this in a later commit")
-    )]
     pub fn connect(home: Home, key: ServiceAccountKey, principal: P) -> Result<Self, Error> {
         Ok(Peek {
             home,
@@ -350,7 +362,10 @@ impl<P: Principal> Peek<P> {
             },
         };
         match P::KIND {
-            PrincipalKind::Human => Ok((id, Access::Human)),
+            PrincipalKind::Human => {
+                let entry = config.by_id(&id).cloned();
+                Ok((id, Access::Human(entry)))
+            }
             PrincipalKind::Agent => {
                 let entry = visible
                     .into_iter()
@@ -555,21 +570,24 @@ fn summarize(
     access: &Access,
 ) -> TabSummary {
     let (header, data) = split_header(rows);
+    let kind = |col: Col| match ColumnKind::of(data.iter().filter_map(|r| r.get(col.0 as usize))) {
+        ColumnKind::Number if dates.contains(&col) => ColumnKind::Date,
+        kind => kind,
+    };
     let columns = access
-        .gate(header, data)
+        .agent_view(header, data)
         .columns()
         .iter()
         .map(|c| ColumnInfo {
             name: c.name.clone(),
             col: c.col,
-            access: match c.blocked {
-                Some(reason) => ColumnAccess::Blocked(reason),
-                None => ColumnAccess::Open(
-                    match ColumnKind::of(data.iter().filter_map(|r| r.get(c.col.0 as usize))) {
-                        ColumnKind::Number if dates.contains(&c.col) => ColumnKind::Date,
-                        kind => kind,
-                    },
-                ),
+            access: match (c.blocked, access) {
+                (None, _) => ColumnAccess::Open(kind(c.col)),
+                (Some(reason), Access::Agent(_)) => ColumnAccess::Blocked(reason),
+                (Some(reason), Access::Human(_)) => ColumnAccess::AgentsBlocked {
+                    kind: kind(c.col),
+                    reason,
+                },
             },
         })
         .collect();

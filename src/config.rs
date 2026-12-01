@@ -3,11 +3,11 @@
 //! tool call.
 
 use crate::engine::model::{Alias, ColumnName, SpreadsheetId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -20,10 +20,6 @@ impl Home {
     /// `$PEEK_HOME` for everything, else `<config dir>/peek` (`~/Library/Application
     /// Support/peek` on macOS) with the audit log under `<state dir>/peek` where the platform
     /// has one (`~/.local/state/peek` on Linux).
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "the CLI calls this in a later commit")
-    )]
     pub fn resolve() -> Result<Self, ConfigError> {
         if let Some(dir) = std::env::var_os("PEEK_HOME") {
             return Ok(Home::at(Path::new(&dir)));
@@ -56,7 +52,7 @@ impl Home {
 }
 
 /// What agents may do with one spreadsheet. Agents never write, whatever the grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Grant {
     /// Invisible to agents: not listed, and every call fails as if unregistered.
@@ -64,20 +60,57 @@ pub enum Grant {
     Read,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SheetEntry {
     pub alias: Alias,
     pub id: SpreadsheetId,
     pub agent: Grant,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_columns: Vec<ColumnName>,
     /// Overrides the built-in contact patterns and the email sniff, never `blocked_columns`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unblocked_columns: Vec<ColumnName>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+impl SheetEntry {
+    pub fn new(alias: Alias, id: SpreadsheetId, agent: Grant) -> Self {
+        SheetEntry {
+            alias,
+            id,
+            agent,
+            blocked_columns: Vec::new(),
+            unblocked_columns: Vec::new(),
+        }
+    }
+
+    /// Blocks `column` for agents whatever its header or contents, and drops any unblock.
+    pub fn block(&mut self, column: &ColumnName) {
+        self.unblocked_columns
+            .retain(|c| !c.matches(column.as_str()));
+        if !self
+            .blocked_columns
+            .iter()
+            .any(|c| c.matches(column.as_str()))
+        {
+            self.blocked_columns.push(column.clone());
+        }
+    }
+
+    /// Opens `column` to agents even if its header or contents look like contact data.
+    pub fn unblock(&mut self, column: &ColumnName) {
+        self.blocked_columns.retain(|c| !c.matches(column.as_str()));
+        if !self
+            .unblocked_columns
+            .iter()
+            .any(|c| c.matches(column.as_str()))
+        {
+            self.unblocked_columns.push(column.clone());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default, rename = "sheet")]
@@ -122,6 +155,53 @@ impl Config {
 
     pub fn by_id(&self, id: &SpreadsheetId) -> Option<&SheetEntry> {
         self.sheets.iter().find(|s| &s.id == id)
+    }
+
+    pub fn by_alias_mut(&mut self, alias: &Alias) -> Option<&mut SheetEntry> {
+        self.sheets.iter_mut().find(|s| &s.alias == alias)
+    }
+
+    pub fn add(&mut self, entry: SheetEntry) -> Result<(), ConfigError> {
+        self.sheets.push(entry);
+        let checked = self.refuse_duplicates();
+        if checked.is_err() {
+            self.sheets.pop();
+        }
+        checked
+    }
+
+    /// Replaces `config.toml` whole: written at 0600 under a temporary name in a 0700
+    /// directory, then renamed, so a reader never sees half a file. Comments are not kept.
+    pub fn save(&self, home: &Home) -> Result<(), ConfigError> {
+        let path = home.config_path();
+        let io_at = |path: &Path| {
+            let path = path.to_owned();
+            move |source| ConfigError::Io { path, source }
+        };
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&home.dir)
+            .map_err(io_at(&home.dir))?;
+        let text = toml::to_string(self).expect("the registry serializes");
+        let tmp = home
+            .dir
+            .join(format!(".config.toml.{}.tmp", std::process::id()));
+        let written = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(text.as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_at(&path)(e));
+        }
+        Ok(())
     }
 
     fn refuse_duplicates(&self) -> Result<(), ConfigError> {
@@ -263,6 +343,39 @@ pub mod tests {
             load(&two("a", "b", ID)),
             Err(ConfigError::Duplicate { what: "id", .. })
         ));
+    }
+
+    #[test]
+    fn saved_entries_load_back_with_their_column_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(&dir.path().join("peek"));
+        let mut config = Config::default();
+        let alias = Alias::parse("accounts").unwrap();
+        let id = SpreadsheetId::parse(ID).unwrap();
+        config
+            .add(SheetEntry::new(alias.clone(), id.clone(), Grant::Read))
+            .unwrap();
+        let duplicate = SheetEntry::new(Alias::parse("other").unwrap(), id, Grant::None);
+        assert!(matches!(
+            config.add(duplicate),
+            Err(ConfigError::Duplicate { what: "id", .. })
+        ));
+        let entry = config.by_alias_mut(&alias).unwrap();
+        entry.block(&ColumnName::new("Name"));
+        entry.unblock(&ColumnName::new("Contact Status"));
+        entry.block(&ColumnName::new("contact status"));
+        entry.unblock(&ColumnName::new("name"));
+        config.save(&home).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.config_path()), 0o600);
+        assert_eq!(mode(home.dir()), 0o700);
+        let loaded = Config::load(&home).unwrap();
+        assert_eq!(loaded.sheets().len(), 1);
+        let entry = loaded.by_alias(&alias).unwrap();
+        assert_eq!(entry.agent, Grant::Read);
+        assert_eq!(entry.blocked_columns, [ColumnName::new("contact status")]);
+        assert_eq!(entry.unblocked_columns, [ColumnName::new("name")]);
     }
 
     #[test]

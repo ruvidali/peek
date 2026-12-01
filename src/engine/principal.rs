@@ -22,13 +22,24 @@ pub enum PrincipalKind {
 
 pub struct Agent;
 
-/// Only tests can build one in this phase. The TUI adds a constructor that requires an
-/// interactive terminal, which an MCP stdio process cannot satisfy.
+/// Built only at an interactive terminal, which an MCP stdio process cannot provide. A
+/// guardrail against the MCP surface, not a boundary against an agent with a shell.
 pub struct Human {
     _private: (),
 }
 
 impl Human {
+    /// `None` unless stdin and stdout are both terminals.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "asks whether stdout is a terminal and writes nothing"
+    )]
+    pub fn at_terminal() -> Option<Self> {
+        use std::io::IsTerminal;
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        interactive.then_some(Human { _private: () })
+    }
+
     #[cfg(test)]
     pub fn for_test() -> Self {
         Human { _private: () }

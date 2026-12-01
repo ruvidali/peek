@@ -2,14 +2,14 @@
 //! constructor, so nothing downstream re-validates.
 
 use super::a1;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const ALIAS_MAX_LEN: usize = 32;
 
 /// The charset check is load-bearing: the id goes into a URL path, so it can never carry `/`,
 /// `?`, `#`, or `..`. Ids are longer than any alias, so a bare string never parses as both.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct SpreadsheetId(String);
 
@@ -66,7 +66,7 @@ fn id_in_url(url: &str) -> Option<&str> {
 }
 
 /// `[a-z0-9_-]{1,32}`, so it can never be mistaken for a spreadsheet id or URL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct Alias(String);
 
@@ -146,7 +146,7 @@ impl fmt::Display for TabTitle {
 }
 
 /// A header as a caller names it. Matched against headers case-insensitively.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ColumnName(String);
 
@@ -461,6 +461,17 @@ pub enum ColumnKind {
 }
 
 impl ColumnKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColumnKind::Number => "number",
+            ColumnKind::Date => "date",
+            ColumnKind::Text => "text",
+            ColumnKind::Bool => "bool",
+            ColumnKind::Mixed => "mixed",
+            ColumnKind::Empty => "empty",
+        }
+    }
+
     pub fn of<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Self {
         cells.into_iter().fold(ColumnKind::Empty, |kind, cell| {
             let this = match cell {

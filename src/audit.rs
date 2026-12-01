@@ -42,10 +42,6 @@ pub enum Event<'a> {
         cells: usize,
         formula: bool,
     },
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "the sheet CLI records these in a later commit")
-    )]
     Registry {
         action: &'a str,
         alias: &'a str,

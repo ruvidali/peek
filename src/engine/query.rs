@@ -862,7 +862,7 @@ mod tests {
             blocked_columns: vec![],
             unblocked_columns: vec![],
         };
-        let agent = ColumnGate::for_agent(&header(), &accounts(), &sheet);
+        let agent = ColumnGate::for_agent(&header(), &accounts(), Some(&sheet));
         let blocked = |result: Result<Plan, Error>| {
             matches!(
                 result,

@@ -362,11 +362,20 @@ async fn describe_reports_counts_kinds_and_blocks_in_three_requests() {
     );
     assert_eq!(book.tabs[1].data_rows, RowCount::Exact(0));
     let human = f.human().describe(&sheet("accounts")).await.unwrap();
-    assert!(
-        human.tabs[0]
-            .columns
-            .iter()
-            .all(|c| matches!(c.access, ColumnAccess::Open(_)))
+    let access: Vec<_> = human.tabs[0].columns.iter().map(|c| c.access).collect();
+    assert_eq!(
+        access[3..5],
+        [
+            ColumnAccess::AgentsBlocked {
+                kind: ColumnKind::Text,
+                reason: BlockReason::ContactHeader
+            },
+            ColumnAccess::AgentsBlocked {
+                kind: ColumnKind::Text,
+                reason: BlockReason::Configured
+            },
+        ],
+        "a human sees the kind and what agents are kept from"
     );
 }
 
@@ -868,4 +877,45 @@ async fn a_formula_edit_is_written_user_entered_and_applies_once() {
         .filter(|c| c.starts_with("put"))
         .collect();
     assert_eq!(puts, ["put user-entered 'Accounts'!G2"]);
+}
+
+/// Against Google itself. Needs the installed key (or `PEEK_CREDENTIALS`) and
+/// `PEEK_LIVE_SHEET` set to a sheet shared with its service account:
+/// `PEEK_LIVE_SHEET=<id> cargo test live_ -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "reads a real spreadsheet; needs the installed key and PEEK_LIVE_SHEET"]
+async fn live_describe_and_count_agree_on_a_real_sheet() {
+    let sheet_id = std::env::var("PEEK_LIVE_SHEET").expect("set PEEK_LIVE_SHEET to a sheet id");
+    let home = Home::resolve().unwrap();
+    let key = crate::auth::load(&crate::auth::key_path(&home)).unwrap();
+    let human = Peek::connect(home, key, Human::for_test()).unwrap();
+    let live = sheet(&sheet_id);
+    let book = human.describe(&live).await.unwrap();
+    eprintln!("\"{}\": {} tabs", book.title, book.tabs.len());
+    for tab in &book.tabs {
+        let names: Vec<_> = tab.columns.iter().map(|c| c.name.as_str()).collect();
+        eprintln!("  {}: {:?}, columns {names:?}", tab.title, tab.data_rows);
+        let count = |group_by: Vec<ColumnName>| Query {
+            tab: tab.title.clone(),
+            filters: vec![],
+            shape: Shape::Count { group_by },
+        };
+        let Ok(QueryResult::Count(bare)) = human.query(&live, count(vec![])).await else {
+            panic!("a bare count of {}", tab.title)
+        };
+        if let RowCount::Exact(n) = tab.data_rows {
+            assert_eq!(bare.total, n, "{}: count() matches describe", tab.title);
+        }
+        for column in &tab.columns {
+            match human.query(&live, count(vec![column.name.clone()])).await {
+                Ok(QueryResult::Count(grouped)) => assert_eq!(
+                    grouped.total, bare.total,
+                    "{}: grouping by {} keeps every row",
+                    tab.title, column.name
+                ),
+                Err(Error::TooManyGroups { .. }) => {}
+                other => panic!("{}: {other:?}", column.name),
+            }
+        }
+    }
 }

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "stdout is the MCP channel; CLI output goes through cli::emit" },
+]
