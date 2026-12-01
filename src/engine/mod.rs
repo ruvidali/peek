@@ -498,10 +498,10 @@ impl Peek<Human> {
             })
             .ok_or_else(|| Error::OutsideGrid {
                 range: format!(
-                    "{}x{} cells at {at} on \"{}\"",
+                    "{}x{} cells at {at} on {}",
                     after.height(),
                     after.width(),
-                    tab.title
+                    crate::text::quoted(tab.title.as_str())
                 ),
                 grid: tab.grid,
             })?;

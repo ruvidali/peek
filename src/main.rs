@@ -13,6 +13,7 @@ mod config;
 mod engine;
 mod mcp;
 mod net;
+mod text;
 
 use std::process::ExitCode;
 

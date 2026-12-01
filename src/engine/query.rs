@@ -144,7 +144,7 @@ fn describe(value: Option<&FilterValue>) -> String {
     match value {
         None => "nothing".to_owned(),
         Some(FilterValue::Many(_)) => "a list".to_owned(),
-        Some(FilterValue::One(Scalar::Text(t))) => format!("{t:?}"),
+        Some(FilterValue::One(Scalar::Text(t))) => crate::text::quoted(t),
         Some(FilterValue::One(Scalar::Number(n))) => n.to_string(),
         Some(FilterValue::One(Scalar::Bool(b))) => b.to_string(),
     }

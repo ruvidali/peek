@@ -302,7 +302,7 @@ async fn agents_see_only_registered_readable_sheets() {
     let err = agent.describe(&sheet("private")).await.unwrap_err();
     assert_eq!(
         err.to_string(),
-        "no spreadsheet registered as \"private\". Registered: accounts"
+        "no spreadsheet registered as \"private\". Registered: \"accounts\""
     );
     assert!(f.book.calls().is_empty(), "denials never reach Google");
     let human = f.human().describe(&sheet(UNREGISTERED)).await.unwrap();
@@ -455,7 +455,7 @@ async fn a_missing_tab_suggests_the_closest_title() {
     let err = f.agent().query(&sheet("accounts"), q).await.unwrap_err();
     assert_eq!(
         err.to_string(),
-        "tab not found: \"Acounts\". Did you mean \"Accounts\"? Tabs: Accounts, Schedule"
+        "tab not found: \"Acounts\". Did you mean \"Accounts\"? Tabs: \"Accounts\", \"Schedule\""
     );
 }
 
@@ -467,7 +467,7 @@ async fn a_described_workbook_finds_tabs_as_queries_do() {
     assert_eq!(found.title, TabTitle::new("Accounts"));
     assert_eq!(
         book.tab(&TabTitle::new("Shedule")).unwrap_err().to_string(),
-        "tab not found: \"Shedule\". Did you mean \"Schedule\"? Tabs: Accounts, Schedule"
+        "tab not found: \"Shedule\". Did you mean \"Schedule\"? Tabs: \"Accounts\", \"Schedule\""
     );
 }
 

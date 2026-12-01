@@ -10,6 +10,7 @@ use crate::engine::model::{
 };
 use crate::engine::{Agent, BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
 use crate::mcp::{self, ServeError};
+use crate::text::SafeText;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -205,7 +206,7 @@ async fn verify(home: &Home, sheet: &str) -> Result<(), CliError> {
     let book = peek.describe(&sheet).await?;
     emit(&format!(
         "ok  \"{}\" is shared with {} and readable",
-        safe(&book.title),
+        SafeText::new(&book.title),
         peek.service_account()
     ));
     let registered = Config::load(home)?.by_id(&book.id).cloned();
@@ -238,7 +239,7 @@ fn describe(book: &Workbook) -> String {
         lines.push(String::new());
         lines.push(format!(
             "{}  {rows}, grid {} x {}",
-            safe(tab.title.as_str()),
+            SafeText::new(tab.title.as_str()),
             grouped(tab.grid.rows),
             grouped(tab.grid.cols)
         ));
@@ -256,7 +257,7 @@ fn describe(book: &Workbook) -> String {
             lines.push(format!(
                 "  {:<3} {:<28} {what}",
                 c.col.letters(),
-                safe(c.name.as_str())
+                SafeText::new(c.name.as_str())
             ));
         }
     }
@@ -288,7 +289,7 @@ async fn add(home: &Home, sheet: &str, alias: &str, agent: Grant) -> Result<(), 
     config.save(home)?;
     emit(&format!(
         "ok  \"{}\" is readable: {} tabs",
-        safe(&book.title),
+        SafeText::new(&book.title),
         book.tabs.len()
     ));
     let may = match agent {
@@ -303,7 +304,13 @@ async fn add(home: &Home, sheet: &str, alias: &str, agent: Grant) -> Result<(), 
             t.columns
                 .iter()
                 .filter(|c| matches!(c.access, ColumnAccess::AgentsBlocked { .. }))
-                .map(move |c| format!("{} ({})", safe(c.name.as_str()), safe(t.title.as_str())))
+                .map(move |c| {
+                    format!(
+                        "{} ({})",
+                        SafeText::new(c.name.as_str()),
+                        SafeText::new(t.title.as_str())
+                    )
+                })
         })
         .collect();
     if !blocked.is_empty() {
@@ -326,7 +333,7 @@ fn list(home: &Home) -> Result<(), CliError> {
             "-".to_owned()
         } else {
             cols.iter()
-                .map(|c| safe(c.as_str()))
+                .map(|c| SafeText::new(c.as_str()).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         }
@@ -387,11 +394,14 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
         .flat_map(|t| t.columns.iter().map(|c| &c.name))
         .collect();
     let Some(header) = headers.iter().find(|h| h.matches(column)) else {
-        let mut all: Vec<String> = headers.iter().map(|h| safe(h.as_str())).collect();
+        let mut all: Vec<String> = headers
+            .iter()
+            .map(|h| SafeText::new(h.as_str()).to_string())
+            .collect();
         all.dedup();
         return Err(CliError::Usage(format!(
             "no tab of \"{alias}\" has a column \"{}\". Columns: {}",
-            safe(column),
+            SafeText::new(column),
             all.join(", ")
         )));
     };
@@ -417,7 +427,7 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
     config.save(home)?;
     emit(&format!(
         "ok  \"{}\" on {alias} is now {now}, on every tab",
-        safe(header.as_str())
+        SafeText::new(header.as_str())
     ));
     Ok(())
 }
@@ -429,21 +439,6 @@ fn connect<P: Principal>(home: &Home, principal: P) -> Result<Peek<P>, CliError>
 
 fn at_terminal() -> Result<Human, CliError> {
     Human::at_terminal().ok_or(CliError::NotATerminal)
-}
-
-/// Sheet text can hold terminal escape sequences. Control characters and bidi overrides become
-/// U+FFFD before anything reaches the terminal.
-fn safe(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if c.is_control() || bidi {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 fn grouped(n: u32) -> String {
@@ -484,15 +479,6 @@ pub enum CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terminal_escapes_in_sheet_text_are_neutralized() {
-        let hostile = "Bal\u{1b}]52;c;ZXZpbA==\u{7}ance\u{202E}gpj.exe\u{9b}2J";
-        let shown = safe(hostile);
-        assert!(!shown.chars().any(|c| c.is_control()), "{shown:?}");
-        assert!(!shown.contains('\u{202E}'));
-        assert!(shown.starts_with("Bal\u{FFFD}]52;c;"));
-    }
 
     /// What `peek auth verify` prints under the header lines, for a human's describe.
     #[test]
