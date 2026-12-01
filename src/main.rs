@@ -9,5 +9,6 @@
 mod auth;
 mod config;
 mod engine;
+mod net;
 
 fn main() {}
