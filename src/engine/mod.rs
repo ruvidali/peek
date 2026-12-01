@@ -6,6 +6,7 @@
 
 mod a1;
 mod backend;
+mod cache;
 mod change;
 mod digest;
 mod error;
@@ -35,10 +36,12 @@ pub use principal::{Agent, Human, Principal};
 )]
 pub use query::{Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, Scalar, Shape};
 
+use crate::audit::{self, Event, Who};
 use crate::auth::ServiceAccountEmail;
 use crate::auth::{ServiceAccountKey, TokenSource};
 use crate::config::{Config, Grant, Home, SheetEntry};
 use backend::{Render, Sheets, TabMeta, Values};
+use cache::SnapshotCache;
 use change::Check;
 use error::Hint;
 use gate::ColumnGate;
@@ -48,6 +51,7 @@ use model::{
 };
 use principal::PrincipalKind;
 use query::{Plan, TabSnapshot};
+use std::sync::Arc;
 
 /// Data rows `describe` reads per tab. Past this, a tab's count is `AtLeast`.
 const SCAN_ROWS: u32 = 5_000;
@@ -57,6 +61,7 @@ const FORMAT_ROWS: u32 = 5;
 pub struct Peek<P: Principal> {
     home: Home,
     sheets: Sheets,
+    snapshots: SnapshotCache,
     _principal: P,
 }
 
@@ -138,6 +143,7 @@ impl<P: Principal> Peek<P> {
         Ok(Peek {
             home,
             sheets: Sheets::google(TokenSource::new(key, P::CEILING)?)?,
+            snapshots: SnapshotCache::default(),
             _principal: principal,
         })
     }
@@ -147,6 +153,7 @@ impl<P: Principal> Peek<P> {
         Peek {
             home,
             sheets: Sheets::memory(book, P::CEILING),
+            snapshots: SnapshotCache::default(),
             _principal: principal,
         }
     }
@@ -201,7 +208,19 @@ impl<P: Principal> Peek<P> {
                 let height = window.map_or(0, |w| w.rect.height());
                 summarize(tab, &rows, height, &dates, &access)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if P::KIND == PrincipalKind::Agent {
+            let sheet = id.to_string();
+            let tabs = tabs.len();
+            audit::record(
+                &self.home.audit_path(),
+                Who::Agent,
+                Event::Describe {
+                    sheet: &sheet,
+                    tabs,
+                },
+            )?;
+        }
         Ok(Workbook {
             id,
             title: meta.title,
@@ -212,7 +231,8 @@ impl<P: Principal> Peek<P> {
     /// Rows or counts from one tab. Columns pass through the contact-column gate, and only the
     /// columns the query touches are loaded. For agents, blocked column values are read in
     /// exactly one request: the header plus a sniff sample of the first 200 data rows. Every
-    /// query ranges over the tab's full data extent, so grouped and bare counts agree.
+    /// query ranges over the tab's full data extent, so grouped and bare counts agree. The
+    /// loaded snapshot is reused for 30 seconds by any query touching the same columns.
     pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
         let (id, access) = self.resolve(sheet)?;
         let tab = find_tab(self.sheets.meta(&id).await?.tabs, &query.tab)?;
@@ -227,14 +247,51 @@ impl<P: Principal> Peek<P> {
         };
         let (header, sample) = split_header(&head);
         let plan = Plan::resolve(query.filters, query.shape, &access.gate(header, sample))?;
+        let snapshot = match self.snapshots.get(&id, tab.id, plan.columns()) {
+            Some(snapshot) => snapshot,
+            None => {
+                let snapshot = Arc::new(self.load(&id, &tab, &plan, sample.len()).await?);
+                self.snapshots
+                    .put(&id, tab.id, plan.columns(), snapshot.clone());
+                snapshot
+            }
+        };
+        let result = query::run(&snapshot, &plan)?;
+        if P::KIND == PrincipalKind::Agent {
+            let (rows, returned) = match &result {
+                QueryResult::Rows(page) => (page.matched, page.rows.len() as u32),
+                QueryResult::Count(counts) => (counts.total, 0),
+            };
+            let sheet = id.to_string();
+            let event = Event::Query {
+                sheet: &sheet,
+                tab: tab.title.as_str(),
+                columns: plan.columns().iter().map(|c| c.name().as_str()).collect(),
+                rows,
+                returned,
+            };
+            audit::record(&self.home.audit_path(), Who::Agent, event)?;
+        }
+        Ok(result)
+    }
+
+    /// The plan's columns from row 2 down, over the tab's full data extent. `sampled` data rows
+    /// were already read with the header.
+    async fn load(
+        &self,
+        id: &SpreadsheetId,
+        tab: &TabMeta,
+        plan: &Plan,
+        sampled: usize,
+    ) -> Result<TabSnapshot, Error> {
         let ranges: Option<Vec<Range>> = plan
             .columns()
             .iter()
-            .map(|c| column_below_header(&tab, c.col()))
+            .map(|c| column_below_header(tab, c.col()))
             .collect();
         let loaded = match ranges {
             Some(ranges) if !ranges.is_empty() => {
-                self.sheets.get(&id, &ranges, Render::Values).await?
+                self.sheets.get(id, &ranges, Render::Values).await?
             }
             _ => vec![Values::new(); plan.columns().len()],
         };
@@ -247,11 +304,11 @@ impl<P: Principal> Peek<P> {
         let seen = columns
             .iter()
             .map(|(_, cells)| filled_len(cells))
-            .chain([sample.len()])
+            .chain([sampled])
             .max()
             .unwrap_or(0) as u32;
-        let rows = self.data_rows(&id, &tab, seen).await?;
-        query::run(&TabSnapshot::new(rows, columns), &plan)
+        let rows = self.data_rows(id, tab, seen).await?;
+        Ok(TabSnapshot::new(rows, columns))
     }
 
     /// Data rows below the header, through the last row any column fills, as `describe` counts
@@ -379,17 +436,33 @@ impl Peek<Human> {
             .pop()
             .unwrap_or_default();
         let current = Block::padded(&rows, &target.rect);
-        match proposal.check(&current) {
-            Check::AlreadyApplied => Ok(ApplyOutcome::AlreadyApplied),
-            Check::Stale => Ok(ApplyOutcome::Stale { current }),
+        let outcome = match proposal.check(&current) {
+            Check::AlreadyApplied => ApplyOutcome::AlreadyApplied,
+            Check::Stale => ApplyOutcome::Stale { current },
             Check::Write => {
+                let (sheet, range, change) = (
+                    id.to_string(),
+                    target.to_string(),
+                    proposal.id().to_string(),
+                );
+                let event = Event::Write {
+                    sheet: &sheet,
+                    range: &range,
+                    change: &change,
+                    cells: proposal.after().cell_count(),
+                    formula: proposal.mode() == WriteMode::UserEntered,
+                };
+                audit::record(&self.home.audit_path(), Who::Human, event)?;
                 let cells = self
                     .sheets
                     .put(id, &target, proposal.after(), proposal.mode())
                     .await?;
-                Ok(ApplyOutcome::Applied { cells })
+                ApplyOutcome::Applied { cells }
             }
-        }
+        };
+        // Stale means the tab changed too, so every outcome drops what was cached for it.
+        self.snapshots.drop_tab(id, tab.id);
+        Ok(outcome)
     }
 }
 

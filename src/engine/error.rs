@@ -1,6 +1,7 @@
 use super::gate::BlockReason;
 use super::model::{Alias, ColumnName, GridSize, TabTitle};
 use super::query::OpName;
+use crate::audit::AuditError;
 use crate::auth::{AuthError, ServiceAccountEmail};
 use crate::config::ConfigError;
 use crate::net::NetError;
@@ -72,6 +73,8 @@ pub enum Error {
     Net(#[from] NetError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Audit(#[from] AuditError),
 }
 
 fn api_hint(status: u16) -> &'static str {

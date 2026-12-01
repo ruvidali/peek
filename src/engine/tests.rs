@@ -453,7 +453,9 @@ async fn an_unshared_sheet_names_the_service_account() {
     );
 }
 
-#[tokio::test]
+/// The browser edit is invisible while the snapshot is cached, and expires the cursor once the
+/// cache does.
+#[tokio::test(start_paused = true)]
 async fn a_cursor_expires_when_the_tab_changes_between_pages() {
     let f = Fixture::new();
     let agent = f.agent();
@@ -470,10 +472,138 @@ async fn a_cursor_expires_when_the_tab_changes_between_pages() {
         },
         Cell::from("Retail"),
     );
+    let cached = page(agent.query(&sheet("accounts"), q(first.next.clone())).await);
+    assert_eq!(cached.rows, second.rows);
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
     assert!(matches!(
         agent.query(&sheet("accounts"), q(first.next)).await,
         Err(Error::CursorExpired)
     ));
+}
+
+fn column_loads(book: &Book) -> usize {
+    book.calls()
+        .iter()
+        .filter(|c| c.starts_with("get 'Accounts'!A2:"))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loaded_tab_is_reused_for_30_seconds_and_dropped_by_a_write() {
+    let f = Fixture::new();
+    let human = f.human();
+    let by_status = || {
+        on_accounts(
+            vec![filter("Type", OpName::Eq, text("litigation"))],
+            Shape::Count {
+                group_by: vec![ColumnName::new("Status")],
+            },
+        )
+    };
+    let total = |r: Result<QueryResult, Error>| match r.unwrap() {
+        QueryResult::Count(c) => c.total,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(total(human.query(&sheet("accounts"), by_status()).await), 5);
+    assert_eq!(total(human.query(&sheet("accounts"), by_status()).await), 5);
+    assert_eq!(column_loads(&f.book), 1, "the second query reused the load");
+
+    let edit = Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("A4"),
+        values: cells(&[&[Cell::from("Litigation")]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    human.apply(&p).await.unwrap();
+    assert_eq!(total(human.query(&sheet("accounts"), by_status()).await), 6);
+    assert_eq!(
+        column_loads(&f.book),
+        2,
+        "the write dropped the cached load"
+    );
+
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    human.query(&sheet("accounts"), by_status()).await.unwrap();
+    assert_eq!(column_loads(&f.book), 3, "an expired load is read again");
+}
+
+fn audit_lines(f: &Fixture) -> Vec<serde_json::Value> {
+    let path = f.dir.path().join("audit.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_reads_are_audited_by_name_and_count_never_by_value() {
+    let f = Fixture::new();
+    let agent = f.agent();
+    agent.describe(&sheet("accounts")).await.unwrap();
+    let q = on_accounts(
+        vec![filter("Type", OpName::Eq, text("Litigation"))],
+        select(&["Status", "Balance"], Limit::new(2), None),
+    );
+    agent.query(&sheet("accounts"), q).await.unwrap();
+    let lines = audit_lines(&f);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["event"], "describe");
+    assert_eq!(lines[0]["who"], "agent");
+    assert_eq!(lines[0]["tabs"], 2);
+    let query = &lines[1];
+    assert_eq!(
+        (&query["event"], &query["sheet"], &query["tab"]),
+        (&"query".into(), &ID.into(), &"Accounts".into())
+    );
+    assert_eq!(
+        query["columns"],
+        serde_json::json!(["Type", "Status", "Balance"])
+    );
+    assert_eq!((&query["rows"], &query["returned"]), (&5.into(), &2.into()));
+    let raw = std::fs::read_to_string(f.dir.path().join("audit.jsonl")).unwrap();
+    for value in ["Litigation", "Open", "example.com", "-50"] {
+        assert!(
+            !raw.contains(value),
+            "the log holds no cell values: {value}"
+        );
+    }
+    let mode = std::os::unix::fs::MetadataExt::mode(
+        &std::fs::metadata(f.dir.path().join("audit.jsonl")).unwrap(),
+    );
+    assert_eq!(mode & 0o777, 0o600);
+
+    f.human().describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(audit_lines(&f).len(), 2, "human reads are not logged");
+}
+
+#[tokio::test]
+async fn a_write_whose_audit_line_fails_is_never_sent() {
+    let f = Fixture::new();
+    let human = f.human();
+    let edit = || Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("B2"),
+        values: cells(&[&[Cell::Number(1.0)]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit()).await.unwrap();
+    let log = f.dir.path().join("audit.jsonl");
+    std::fs::create_dir(&log).unwrap();
+    let err = human.apply(&p).await.unwrap_err();
+    assert!(matches!(err, Error::Audit(_)), "{err}");
+    assert_eq!(puts(&f.book), 0);
+
+    std::fs::remove_dir(&log).unwrap();
+    assert_eq!(
+        human.apply(&p).await.unwrap(),
+        ApplyOutcome::Applied { cells: 1 }
+    );
+    let lines = audit_lines(&f);
+    assert_eq!(
+        (&lines[0]["event"], &lines[0]["who"], &lines[0]["range"]),
+        (&"write".into(), &"human".into(), &"'Accounts'!B2".into())
+    );
+    assert_eq!(lines[0]["change"], p.id().to_string());
 }
 
 #[tokio::test]

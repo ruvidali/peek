@@ -13,27 +13,37 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct Home {
     dir: PathBuf,
+    state: PathBuf,
 }
 
 impl Home {
-    /// `$PEEK_HOME`, else `<config dir>/peek` (`~/Library/Application Support/peek` on macOS).
-    #[expect(
-        dead_code,
-        reason = "main resolves the home once a surface exists; tests use Home::at"
+    /// `$PEEK_HOME` for everything, else `<config dir>/peek` (`~/Library/Application
+    /// Support/peek` on macOS) with the audit log under `<state dir>/peek` where the platform
+    /// has one (`~/.local/state/peek` on Linux).
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "the CLI calls this in a later commit")
     )]
     pub fn resolve() -> Result<Self, ConfigError> {
-        std::env::var_os("PEEK_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::config_dir().map(|d| d.join("peek")))
-            .map(|dir| Home { dir })
-            .ok_or(ConfigError::NoHome)
+        if let Some(dir) = std::env::var_os("PEEK_HOME") {
+            return Ok(Home::at(Path::new(&dir)));
+        }
+        let dir = dirs::config_dir()
+            .map(|d| d.join("peek"))
+            .ok_or(ConfigError::NoHome)?;
+        let state = dirs::state_dir().map_or_else(|| dir.clone(), |d| d.join("peek"));
+        Ok(Home { dir, state })
     }
 
-    #[cfg(test)]
     pub fn at(dir: &Path) -> Self {
         Home {
             dir: dir.to_owned(),
+            state: dir.to_owned(),
         }
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.state.join("audit.jsonl")
     }
 
     pub fn dir(&self) -> &Path {
