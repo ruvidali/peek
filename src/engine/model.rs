@@ -136,7 +136,8 @@ impl fmt::Display for TabTitle {
 }
 
 /// A header as a caller names it. Matched against headers case-insensitively.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(transparent)]
 pub struct ColumnName(String);
 
 impl ColumnName {
