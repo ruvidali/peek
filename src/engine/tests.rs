@@ -460,6 +460,18 @@ async fn a_missing_tab_suggests_the_closest_title() {
 }
 
 #[tokio::test]
+async fn a_described_workbook_finds_tabs_as_queries_do() {
+    let f = Fixture::new();
+    let book = f.agent().describe(&sheet("accounts")).await.unwrap();
+    let found = book.tab(&TabTitle::new("ACCOUNTS")).unwrap();
+    assert_eq!(found.title, TabTitle::new("Accounts"));
+    assert_eq!(
+        book.tab(&TabTitle::new("Shedule")).unwrap_err().to_string(),
+        "tab not found: \"Shedule\". Did you mean \"Schedule\"? Tabs: Accounts, Schedule"
+    );
+}
+
+#[tokio::test]
 async fn an_unshared_sheet_names_the_service_account() {
     let f = Fixture::new();
     let missing = "1NoSuChShEeTxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXxXx";

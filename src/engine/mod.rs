@@ -574,14 +574,31 @@ fn visible<P: Principal>(sheet: &SheetEntry) -> bool {
     P::KIND == PrincipalKind::Human || sheet.agent == Grant::Read
 }
 
-fn find_tab(tabs: Vec<TabMeta>, title: &TabTitle) -> Result<TabMeta, Error> {
+impl Workbook {
+    /// The tab `title` names, matched as `query` matches it.
+    pub fn tab(&self, title: &TabTitle) -> Result<&TabSummary, Error> {
+        let i = tab_index(self.tabs.iter().map(|t| &t.title), title)?;
+        Ok(&self.tabs[i])
+    }
+}
+
+fn find_tab(mut tabs: Vec<TabMeta>, title: &TabTitle) -> Result<TabMeta, Error> {
+    let i = tab_index(tabs.iter().map(|t| &t.title), title)?;
+    Ok(tabs.swap_remove(i))
+}
+
+/// Titles compare case-insensitively. A miss suggests the closest title and lists them all.
+fn tab_index<'a>(
+    titles: impl Iterator<Item = &'a TabTitle> + Clone,
+    title: &TabTitle,
+) -> Result<usize, Error> {
     let wanted = title.as_str().to_lowercase();
-    let hint = Hint::new(title.as_str(), tabs.iter().map(|t| t.title.as_str()));
-    tabs.into_iter()
-        .find(|t| t.title.as_str().to_lowercase() == wanted)
+    titles
+        .clone()
+        .position(|t| t.as_str().to_lowercase() == wanted)
         .ok_or_else(|| Error::TabNotFound {
             tab: title.clone(),
-            hint,
+            hint: Hint::new(title.as_str(), titles.map(TabTitle::as_str)),
         })
 }
 
