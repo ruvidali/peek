@@ -322,12 +322,16 @@ async fn revoking_a_grant_reaches_a_running_agent_on_its_next_call() {
 }
 
 #[tokio::test]
-async fn describe_reports_counts_kinds_and_blocks_in_two_requests() {
+async fn describe_reports_counts_kinds_and_blocks_in_three_requests() {
     let f = Fixture::new();
     let book = f.agent().describe(&sheet("accounts")).await.unwrap();
     assert_eq!(
         f.book.calls(),
-        ["meta", "get 'Accounts'!A1:Z1000, 'Schedule'!A1:Z1000"]
+        [
+            "meta",
+            "get 'Accounts'!A1:Z1000, 'Schedule'!A1:Z1000",
+            "formats 'Accounts'!A2:Z6, 'Schedule'!A2:Z6"
+        ]
     );
     let accounts = &book.tabs[0];
     assert_eq!(
@@ -363,6 +367,35 @@ async fn describe_reports_counts_kinds_and_blocks_in_two_requests() {
             .columns
             .iter()
             .all(|c| matches!(c.access, ColumnAccess::Open(_)))
+    );
+}
+
+/// A date format alone does not make a column a date column: its values must be numbers.
+#[tokio::test]
+async fn numeric_columns_formatted_as_dates_are_dates() {
+    let f = Fixture::new();
+    let t = |s: &str| Cell::from(s);
+    let tab = rows(&[
+        &[t("Opened"), t("Type"), t("Balance")],
+        &[Cell::Number(45_292.0), t("Retail"), Cell::Number(-5.0)],
+    ]);
+    let book = Book::new()
+        .with_tab(&id(ID), "Accounts", tab)
+        .with_date_columns(&id(ID), "Accounts", &[0, 1]);
+    let human = Peek::with_memory(Home::at(f.dir.path()), Arc::new(book), Human::for_test());
+    let described = human.describe(&sheet(ID)).await.unwrap();
+    let kinds: Vec<_> = described.tabs[0]
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.access))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("Opened", ColumnAccess::Open(ColumnKind::Date)),
+            ("Type", ColumnAccess::Open(ColumnKind::Text)),
+            ("Balance", ColumnAccess::Open(ColumnKind::Number)),
+        ]
     );
 }
 

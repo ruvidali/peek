@@ -451,6 +451,9 @@ pub enum RowCount {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnKind {
     Number,
+    /// Numbers formatted as a date, time, or both. Values are serial day numbers counted from
+    /// 1899-12-30, as Sheets stores them.
+    Date,
     Text,
     Bool,
     Mixed,

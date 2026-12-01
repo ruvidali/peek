@@ -6,7 +6,7 @@ mod google;
 pub mod memory;
 
 use super::error::Error;
-use super::model::{Block, Cell, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode};
+use super::model::{Block, Cell, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode};
 use crate::auth::{Scope, ServiceAccountEmail, TokenSource};
 use std::sync::Arc;
 
@@ -90,6 +90,22 @@ impl Sheets {
         match &self.inner {
             Inner::Google(google) => google.get(id, ranges, render).await,
             Inner::Memory(book) => book.get(id, ranges),
+        }
+    }
+
+    /// Per range, the columns where some cell carries a date, time, or date-time number
+    /// format. Formats only, never values. No request when `ranges` is empty.
+    pub async fn date_columns(
+        &self,
+        id: &SpreadsheetId,
+        ranges: &[Range],
+    ) -> Result<Vec<Vec<Col>>, Error> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.inner {
+            Inner::Google(google) => google.date_columns(id, ranges).await,
+            Inner::Memory(book) => book.date_columns(id, ranges),
         }
     }
 

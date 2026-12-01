@@ -6,18 +6,22 @@ use super::{Meta, Render, TabMeta, Values};
 use crate::auth::{Scope, ServiceAccountEmail, TokenSource};
 use crate::engine::error::Error;
 use crate::engine::model::{
-    Block, Cell, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
+    Block, Cell, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
 };
 use crate::net::{self, NetError};
 use reqwest::{Method, RequestBuilder, Url};
 use secrecy::ExposeSecret;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 const API: &str = "https://sheets.googleapis.com/v4/spreadsheets";
 const HOST: &str = "sheets.googleapis.com";
 const META_FIELDS: &str = "properties.title,sheets.properties(sheetId,title,index,sheetType,gridProperties(rowCount,columnCount))";
+const FORMAT_FIELDS: &str =
+    "sheets(properties.title,data(startColumn,rowData.values.effectiveFormat.numberFormat.type))";
+const DATE_FORMATS: [&str; 3] = ["DATE", "TIME", "DATE_TIME"];
 /// Retries after the first attempt, so at most five requests and about 15 seconds of waiting.
 const RETRIES: u32 = 4;
 
@@ -110,6 +114,47 @@ impl Google {
             .value_ranges
             .into_iter()
             .map(|r| r.values.into_iter().map(cells).collect())
+            .collect())
+    }
+
+    /// One `spreadsheets.get` whose field mask admits only each cell's number-format type.
+    pub async fn date_columns(
+        &self,
+        id: &SpreadsheetId,
+        ranges: &[Range],
+    ) -> Result<Vec<Vec<Col>>, Error> {
+        let url = self.url(id, &[]);
+        let mut query = vec![("fields", FORMAT_FIELDS.to_owned())];
+        query.extend(ranges.iter().map(|r| ("ranges", r.to_string())));
+        let body = self
+            .send(Scope::ReadOnly, |http| http.get(url.clone()).query(&query))
+            .await?;
+        let wire: FormatsWire = decode(&body)?;
+        let mut by_tab: HashMap<String, BTreeSet<u32>> = HashMap::new();
+        for sheet in wire.sheets {
+            let cols = by_tab.entry(sheet.properties.title).or_default();
+            for grid in sheet.data {
+                for row in grid.row_data {
+                    for (cell, c) in row.values.into_iter().zip(grid.start_column..) {
+                        let kind = cell
+                            .effective_format
+                            .and_then(|f| f.number_format)
+                            .and_then(|n| n.kind);
+                        if kind.is_some_and(|k| DATE_FORMATS.contains(&k.as_str())) {
+                            cols.insert(c);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ranges
+            .iter()
+            .map(|r| {
+                by_tab
+                    .get(r.tab.as_str())
+                    .map(|cols| cols.iter().map(|&c| Col(c)).collect())
+                    .unwrap_or_default()
+            })
             .collect())
     }
 
@@ -324,6 +369,52 @@ enum CellIn {
     Bool(bool),
     Number(f64),
     Text(String),
+}
+
+#[derive(Deserialize)]
+struct FormatsWire {
+    #[serde(default)]
+    sheets: Vec<FormatSheetWire>,
+}
+
+#[derive(Deserialize)]
+struct FormatSheetWire {
+    properties: TitleWire,
+    #[serde(default)]
+    data: Vec<GridDataWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GridDataWire {
+    #[serde(default)]
+    start_column: u32,
+    #[serde(default)]
+    row_data: Vec<RowDataWire>,
+}
+
+#[derive(Deserialize)]
+struct RowDataWire {
+    #[serde(default)]
+    values: Vec<CellFormatWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CellFormatWire {
+    effective_format: Option<FormatWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatWire {
+    number_format: Option<NumberFormatWire>,
+}
+
+#[derive(Deserialize)]
+struct NumberFormatWire {
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -641,6 +732,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ApiDisabled), "{err}");
+    }
+
+    /// Rows 2-6 of two tabs. Empty cells come back as `{}`, and a tab's first column index is
+    /// left out when it is 0.
+    #[tokio::test]
+    async fn date_columns_come_from_number_format_types() {
+        let server = MockServer::start().await;
+        let fmt = |t: &str| json!({"effectiveFormat": {"numberFormat": {"type": t}}});
+        Mock::given(method("GET"))
+            .and(path(SHEET))
+            .and(query_param("fields", FORMAT_FIELDS))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sheets": [
+                    {"properties": {"title": "Accounts"}, "data": [{"rowData": [
+                        {"values": [fmt("NUMBER"), fmt("DATE"), {}, fmt("TEXT")]},
+                        {"values": [{}, {}, fmt("DATE_TIME"), {}, fmt("TIME")]}
+                    ]}]},
+                    {"properties": {"title": "Notes"}, "data": [{}]}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let g = google(&server, Scope::ReadOnly).await;
+        let ranges = [range("Accounts", 1, 0, 5, 26), range("Notes", 1, 0, 5, 26)];
+        let dates = g.date_columns(&id(), &ranges).await.unwrap();
+        assert_eq!(dates, [vec![Col(1), Col(2), Col(4)], vec![]]);
     }
 
     #[tokio::test]

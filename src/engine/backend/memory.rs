@@ -6,7 +6,7 @@ use super::{Meta, TabMeta, Values};
 use crate::auth::ServiceAccountEmail;
 use crate::engine::error::{Error, Hint};
 use crate::engine::model::{
-    Block, Cell, CellRef, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
+    Block, Cell, CellRef, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,6 +20,7 @@ pub struct Book {
 struct MemTab {
     meta: TabMeta,
     cells: HashMap<(u32, u32), Cell>,
+    date_columns: Vec<u32>,
 }
 
 impl Book {
@@ -66,7 +67,21 @@ impl Book {
             index,
             grid,
         };
-        tabs.push(MemTab { meta, cells });
+        tabs.push(MemTab {
+            meta,
+            cells,
+            date_columns: Vec::new(),
+        });
+        drop(sheets);
+        self
+    }
+
+    /// Gives every cell in `cols` a date number format, as typing a date in the UI does.
+    pub fn with_date_columns(self, id: &SpreadsheetId, tab: &str, cols: &[u32]) -> Self {
+        let mut sheets = self.sheets.lock().expect("book lock");
+        find(&mut sheets, id, tab)
+            .expect("test tab exists")
+            .date_columns = cols.to_vec();
         drop(sheets);
         self
     }
@@ -137,6 +152,29 @@ impl Book {
                     rows.pop();
                 }
                 Ok(rows)
+            })
+            .collect()
+    }
+
+    pub fn date_columns(
+        &self,
+        id: &SpreadsheetId,
+        ranges: &[Range],
+    ) -> Result<Vec<Vec<Col>>, Error> {
+        let a1: Vec<String> = ranges.iter().map(Range::to_string).collect();
+        self.record(format!("formats {}", a1.join(", ")));
+        let mut sheets = self.sheets.lock().expect("book lock");
+        ranges
+            .iter()
+            .map(|range| {
+                let tab = self.tab_for(&mut sheets, id, range)?;
+                let (from, to) = (range.rect.top_left(), range.rect.bottom_right());
+                Ok(tab
+                    .date_columns
+                    .iter()
+                    .filter(|&&c| (from.col.0..=to.col.0).contains(&c))
+                    .map(|&c| Col(c))
+                    .collect())
             })
             .collect()
     }

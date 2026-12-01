@@ -51,6 +51,8 @@ use query::{Plan, TabSnapshot};
 
 /// Data rows `describe` reads per tab. Past this, a tab's count is `AtLeast`.
 const SCAN_ROWS: u32 = 5_000;
+/// Data rows whose number formats decide whether a numeric column holds dates.
+const FORMAT_ROWS: u32 = 5;
 
 pub struct Peek<P: Principal> {
     home: Home,
@@ -166,8 +168,9 @@ impl<P: Principal> Peek<P> {
             .collect())
     }
 
-    /// Every tab's grid, data row count, and typed headers. Two requests however many tabs
-    /// there are: the metadata, then one batch read of each tab's first `SCAN_ROWS` data rows.
+    /// Every tab's grid, data row count, and typed headers. Three requests however many tabs
+    /// there are: the metadata, then together one batch read of each tab's first `SCAN_ROWS`
+    /// data rows and one read of the number formats under each header.
     pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
         let (id, access) = self.resolve(sheet)?;
         let meta = self.sheets.meta(&id).await?;
@@ -176,22 +179,27 @@ impl<P: Principal> Peek<P> {
             .iter()
             .map(|t| top_rows(t, SCAN_ROWS + 1))
             .collect();
+        let formats: Vec<Option<Range>> = meta.tabs.iter().map(first_data_rows).collect();
         let ranges: Vec<Range> = windows.iter().flatten().cloned().collect();
-        let mut values = self
-            .sheets
-            .get(&id, &ranges, Render::Values)
-            .await?
-            .into_iter();
+        let format_ranges: Vec<Range> = formats.iter().flatten().cloned().collect();
+        let (values, dates) = tokio::try_join!(
+            self.sheets.get(&id, &ranges, Render::Values),
+            self.sheets.date_columns(&id, &format_ranges),
+        )?;
+        let (mut values, mut dates) = (values.into_iter(), dates.into_iter());
         let tabs = meta
             .tabs
             .into_iter()
             .zip(windows)
-            .map(|(tab, window)| {
+            .zip(formats)
+            .map(|((tab, window), format)| {
                 let rows = window
                     .as_ref()
                     .and_then(|_| values.next())
                     .unwrap_or_default();
-                summarize(tab, &rows, window.map_or(0, |w| w.rect.height()), &access)
+                let dates = format.and_then(|_| dates.next()).unwrap_or_default();
+                let height = window.map_or(0, |w| w.rect.height());
+                summarize(tab, &rows, height, &dates, &access)
             })
             .collect();
         Ok(Workbook {
@@ -416,6 +424,23 @@ fn top_rows(tab: &TabMeta, n: u32) -> Option<Range> {
     })
 }
 
+/// The first `FORMAT_ROWS` rows below the header across the full width. `None` when the grid
+/// has no data rows.
+fn first_data_rows(tab: &TabMeta) -> Option<Range> {
+    let rect = Rect::new(
+        CellRef {
+            row: Row(1),
+            col: Col(0),
+        },
+        FORMAT_ROWS.min(tab.grid.rows.saturating_sub(1)),
+        tab.grid.cols,
+    )?;
+    Some(Range {
+        tab: tab.title.clone(),
+        rect,
+    })
+}
+
 /// One column from row 2 to the bottom of the grid.
 fn column_below_header(tab: &TabMeta, col: Col) -> Option<Range> {
     let rect = Rect::new(
@@ -449,7 +474,13 @@ fn first_cells(column: Values) -> Vec<Cell> {
         .collect()
 }
 
-fn summarize(tab: TabMeta, rows: &[Vec<Cell>], window_rows: u32, access: &Access) -> TabSummary {
+fn summarize(
+    tab: TabMeta,
+    rows: &[Vec<Cell>],
+    window_rows: u32,
+    dates: &[Col],
+    access: &Access,
+) -> TabSummary {
     let (header, data) = split_header(rows);
     let columns = access
         .gate(header, data)
@@ -460,9 +491,12 @@ fn summarize(tab: TabMeta, rows: &[Vec<Cell>], window_rows: u32, access: &Access
             col: c.col,
             access: match c.blocked {
                 Some(reason) => ColumnAccess::Blocked(reason),
-                None => ColumnAccess::Open(ColumnKind::of(
-                    data.iter().filter_map(|r| r.get(c.col.0 as usize)),
-                )),
+                None => ColumnAccess::Open(
+                    match ColumnKind::of(data.iter().filter_map(|r| r.get(c.col.0 as usize))) {
+                        ColumnKind::Number if dates.contains(&c.col) => ColumnKind::Date,
+                        kind => kind,
+                    },
+                ),
             },
         })
         .collect();
