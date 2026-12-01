@@ -231,13 +231,19 @@ async fn agents_cannot_select_filter_or_group_by_a_blocked_column() {
 }
 
 /// Email is blocked by its header and Name by config, so neither is read below row 1. The
-/// extent probe spans only the allowed columns. Row 1 and the sniff cover every tab, so a
-/// query on another tab reuses them.
+/// extent probe spans only the allowed columns not loaded, below the loaded ones' last row.
+/// Row 1 and the sniff cover every tab, so a query on another tab reuses them.
 #[tokio::test]
 async fn agent_column_loads_never_request_blocked_columns() {
     let f = Fixture::new();
+    let agent = f.agent();
+    let types = on_accounts(vec![], select(&["Type"], Limit::default(), None));
+    assert_eq!(
+        page(agent.query(&sheet("accounts"), types).await).matched,
+        6
+    );
     let all_allowed = on_accounts(vec![], select(&[], Limit::default(), None));
-    let p = page(f.agent().query(&sheet("accounts"), all_allowed).await);
+    let p = page(agent.query(&sheet("accounts"), all_allowed).await);
     assert_eq!(
         p.columns,
         ["Type", "Balance", "Status", "Notes"].map(ColumnName::new)
@@ -257,8 +263,9 @@ async fn agent_column_loads_never_request_blocked_columns() {
             "meta",
             "get 'Accounts'!A1:Z1, 'Schedule'!A1:Z1",
             "get 'Accounts'!A2:C201, 'Accounts'!F2:F201, 'Schedule'!A2:A201",
+            "get 'Accounts'!A2:A1000",
+            "extent 'Accounts'!B8:C1000, 'Accounts'!F8:F1000",
             "get 'Accounts'!A2:C1000, 'Accounts'!F2:F1000",
-            "extent 'Accounts'!A8:C1000, 'Accounts'!F8:F1000",
         ]
     );
 }
@@ -347,12 +354,8 @@ async fn an_agent_session_reads_each_thing_from_google_once() {
     }
     assert_eq!(
         f.book.calls()[5..],
-        [
-            "get 'Accounts'!C2:C1000",
-            "extent 'Accounts'!A7:C1000, 'Accounts'!F7:F1000",
-            "get 'Accounts'!A2:A1000",
-            "extent 'Accounts'!A8:C1000, 'Accounts'!F8:F1000",
-        ]
+        ["get 'Accounts'!C2:C1000", "get 'Accounts'!A2:A1000"],
+        "describe counted the rows, so no count probes for them"
     );
 }
 
@@ -476,6 +479,28 @@ async fn describe_counts_at_least_when_the_scan_budget_runs_out() {
         .map(|t| t.data_rows)
         .collect();
     assert_eq!(counts, [RowCount::Exact(5_000), RowCount::AtLeast(5_000)]);
+}
+
+/// Describe's count of a tab longer than its scan is a lower bound, so a count after it probes
+/// only the rows below the scan.
+#[tokio::test]
+async fn a_count_after_describe_probes_only_past_the_scan() {
+    let f = Fixture::new();
+    let mut tall = vec![vec![Cell::from("N")]];
+    tall.extend((0..5_003).map(|i| vec![Cell::Number(i as f64)]));
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tall));
+    let agent = Peek::with_memory(Home::at(f.dir.path()), book.clone(), Agent);
+    let described = agent.describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(described.tabs[0].data_rows, RowCount::AtLeast(5_000));
+    let bare = on_accounts(vec![], Shape::Count { group_by: vec![] });
+    let Ok(QueryResult::Count(counts)) = agent.query(&sheet("accounts"), bare).await else {
+        panic!("a bare count")
+    };
+    assert_eq!(counts.total, 5_003);
+    assert_eq!(
+        book.calls().last().map(String::as_str),
+        Some("extent 'Accounts'!A5002:A5004")
+    );
 }
 
 #[tokio::test]
@@ -883,6 +908,7 @@ async fn an_edit_past_the_grid_is_refused_before_any_write() {
 /// Status ends a row before Type, and the last row holds only an email. Every count ranges
 /// over the rows describe counts: all three for a human, and for an agent the two that hold
 /// something it may read, since finding the third would mean requesting the email column.
+/// Counts agree whether describe already counted the rows or the query probes for them.
 #[tokio::test]
 async fn every_count_ranges_over_the_tabs_full_data_extent() {
     let t = |s: &str| Cell::from(s);
@@ -896,7 +922,7 @@ async fn every_count_ranges_over_the_tabs_full_data_extent() {
     let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tab));
     let home = || Home::at(f.dir.path());
     let agent = Peek::with_memory(home(), book.clone(), Agent);
-    let human = Peek::with_memory(home(), book, Human::for_test());
+    let human = Peek::with_memory(home(), book.clone(), Human::for_test());
     let agent_rows = agent.describe(&sheet("accounts")).await.unwrap().tabs[0].data_rows;
     let human_rows = human.describe(&sheet("accounts")).await.unwrap().tabs[0].data_rows;
     assert_eq!(
@@ -916,9 +942,19 @@ async fn every_count_ranges_over_the_tabs_full_data_extent() {
                 )
             };
             let label = format!("{} filters, group_by {group_by:?}", filters.len());
+            let fresh_agent = Peek::with_memory(home(), book.clone(), Agent);
+            let fresh_human = Peek::with_memory(home(), book.clone(), Human::for_test());
             for (result, expected) in [
                 (agent.query(&sheet("accounts"), q()).await, agent_expects),
                 (human.query(&sheet("accounts"), q()).await, human_expects),
+                (
+                    fresh_agent.query(&sheet("accounts"), q()).await,
+                    agent_expects,
+                ),
+                (
+                    fresh_human.query(&sheet("accounts"), q()).await,
+                    human_expects,
+                ),
             ] {
                 let Ok(QueryResult::Count(counts)) = result else {
                     panic!("{label}: {result:?}")

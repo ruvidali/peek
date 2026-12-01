@@ -1,11 +1,11 @@
 //! What peek read from each spreadsheet in the last 30 seconds. Google allows about 60 read
 //! requests a minute, and an agent asks many small questions of one sheet, so a call reuses
-//! what earlier calls read: the described workbook, each tab's gate, and the loaded columns.
-//! Everything cached for a sheet is dropped whenever peek writes to it, so only edits made
-//! elsewhere, such as in the browser, can be up to 30 seconds stale.
+//! what earlier calls read: the described workbook, each tab's gate and data extent, and the
+//! loaded columns. Everything cached for a sheet is dropped whenever peek writes to it, so
+//! only edits made elsewhere, such as in the browser, can be up to 30 seconds stale.
 
 use super::gate::{AllowedColumn, ColumnGate};
-use super::model::{SpreadsheetId, TabId};
+use super::model::{RowCount, SpreadsheetId, TabId};
 use super::query::TabSnapshot;
 use super::{TabMeta, Workbook};
 use std::collections::HashMap;
@@ -20,6 +20,9 @@ const TTL: Duration = Duration::from_secs(30);
 pub struct Cache {
     pub workbooks: Ttl<SpreadsheetId, Workbook>,
     pub layouts: Ttl<SpreadsheetId, Arc<Layout>>,
+    /// Data rows through the last one any column this principal may read fills: exact once a
+    /// query has probed, at least `SCAN_ROWS` when describe's scan ran out first.
+    pub extents: Ttl<(SpreadsheetId, TabId), RowCount>,
     pub snapshots: Ttl<SnapshotKey, Arc<TabSnapshot>>,
 }
 
@@ -59,6 +62,7 @@ impl Cache {
     pub fn drop_sheet(&self, sheet: &SpreadsheetId) {
         self.workbooks.retain(|id| id != sheet);
         self.layouts.retain(|id| id != sheet);
+        self.extents.retain(|(id, _)| id != sheet);
         self.snapshots.retain(|key| key.sheet != *sheet);
     }
 }

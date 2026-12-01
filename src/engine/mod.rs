@@ -194,13 +194,16 @@ impl<P: Principal> Peek<P> {
 
     /// Every tab's grid, data row count, and typed headers, with the number formats under each
     /// header read alongside. Each step is one request however many tabs there are, and the
-    /// workbook is reused for 30 seconds.
+    /// workbook is reused for 30 seconds, its row counts by queries too.
     pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
         let (id, access) = self.resolve(sheet)?;
         let book = match self.cache.workbooks.get(&id) {
             Some(book) => book,
             None => {
                 let book = self.read_workbook(&id, &access).await?;
+                for tab in &book.tabs {
+                    self.cache.extents.put((id.clone(), tab.id), tab.data_rows);
+                }
                 self.cache.workbooks.put(id.clone(), book.clone());
                 book
             }
@@ -386,9 +389,10 @@ impl<P: Principal> Peek<P> {
         Ok(result)
     }
 
-    /// The plan's columns from row 2 down, and the data extent over the `readable` columns.
-    /// The loaded columns are known to reach as far as they fill, so only the rows below them
-    /// are probed.
+    /// The plan's columns from row 2 down, and the data extent over the `readable` columns,
+    /// which is known for 30 seconds once a describe or a query has found it. Otherwise the
+    /// loaded columns end where they fill, so only the other readable columns are probed, below
+    /// the rows already known to hold data.
     async fn load(
         &self,
         id: &SpreadsheetId,
@@ -396,11 +400,8 @@ impl<P: Principal> Peek<P> {
         plan: &Plan,
         readable: &[Col],
     ) -> Result<TabSnapshot, Error> {
-        let wanted = runs(
-            tab,
-            plan.columns().iter().map(|c| c.col()),
-            1..tab.grid.rows,
-        );
+        let planned: Vec<Col> = plan.columns().iter().map(|c| c.col()).collect();
+        let wanted = runs(tab, planned.iter().copied(), 1..tab.grid.rows);
         let loaded = self.read_columns(id, &[wanted]).await?.remove(0);
         let columns: Vec<_> = plan
             .columns()
@@ -412,8 +413,21 @@ impl<P: Principal> Peek<P> {
             .map(|(_, cells)| cells.len())
             .max()
             .unwrap_or(0) as u32;
-        let below = runs(tab, readable.iter().copied(), 1 + seen..tab.grid.rows);
-        let rows = seen + self.sheets.extent(id, &below).await?;
+        let key = (id.clone(), tab.id);
+        let rows = match self.cache.extents.get(&key) {
+            Some(RowCount::Exact(rows)) => rows.max(seen),
+            known => {
+                let filled = match known {
+                    Some(RowCount::AtLeast(rows)) => rows.max(seen),
+                    _ => seen,
+                };
+                let others = readable.iter().copied().filter(|c| !planned.contains(c));
+                let below = runs(tab, others, 1 + filled..tab.grid.rows);
+                let rows = filled + self.sheets.extent(id, &below).await?;
+                self.cache.extents.put(key, RowCount::Exact(rows));
+                rows
+            }
+        };
         Ok(TabSnapshot::new(rows, columns))
     }
 
