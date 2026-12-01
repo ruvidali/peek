@@ -1,11 +1,15 @@
-//! Loaded tab snapshots, kept for 30 seconds so paging and repeated counts reuse one load.
-//! Keyed by the exact columns loaded, and dropped for a tab whenever peek writes to it, so
-//! only edits made elsewhere, such as in the browser, can be up to 30 seconds stale.
+//! What peek read from each spreadsheet in the last 30 seconds. Google allows about 60 read
+//! requests a minute, and an agent asks many small questions of one sheet, so a call reuses
+//! what earlier calls read: the described workbook, each tab's gate, and the loaded columns.
+//! Everything cached for a sheet is dropped whenever peek writes to it, so only edits made
+//! elsewhere, such as in the browser, can be up to 30 seconds stale.
 
-use super::gate::AllowedColumn;
+use super::gate::{AllowedColumn, ColumnGate};
 use super::model::{SpreadsheetId, TabId};
 use super::query::TabSnapshot;
+use super::{TabMeta, Workbook};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -13,23 +17,37 @@ use tokio::time::Instant;
 const TTL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
-pub struct SnapshotCache {
-    entries: Mutex<HashMap<Key, (Instant, Arc<TabSnapshot>)>>,
+pub struct Cache {
+    pub workbooks: Ttl<SpreadsheetId, Workbook>,
+    pub layouts: Ttl<SpreadsheetId, Arc<Layout>>,
+    pub snapshots: Ttl<SnapshotKey, Arc<TabSnapshot>>,
 }
 
+/// A spreadsheet's tabs, each with the gate this principal resolves its column names through.
+pub struct Layout {
+    pub title: String,
+    pub tabs: Vec<Tab>,
+}
+
+pub struct Tab {
+    pub meta: TabMeta,
+    pub gate: ColumnGate,
+}
+
+/// The exact columns loaded. Their order is the plan's first-use order, which does not change
+/// what is loaded, so they are sorted.
 #[derive(PartialEq, Eq, Hash)]
-struct Key {
+pub struct SnapshotKey {
     sheet: SpreadsheetId,
     tab: TabId,
     columns: Vec<AllowedColumn>,
 }
 
-impl Key {
-    /// Column order is the plan's first-use order, which does not change what is loaded.
-    fn new(sheet: &SpreadsheetId, tab: TabId, columns: &[AllowedColumn]) -> Self {
+impl SnapshotKey {
+    pub fn new(sheet: &SpreadsheetId, tab: TabId, columns: &[AllowedColumn]) -> Self {
         let mut columns = columns.to_vec();
         columns.sort_by_key(|c| c.col());
-        Key {
+        SnapshotKey {
             sheet: sheet.clone(),
             tab,
             columns,
@@ -37,32 +55,42 @@ impl Key {
     }
 }
 
-impl SnapshotCache {
-    pub fn get(
-        &self,
-        sheet: &SpreadsheetId,
-        tab: TabId,
-        columns: &[AllowedColumn],
-    ) -> Option<Arc<TabSnapshot>> {
-        let entries = self.entries.lock().expect("snapshot cache lock");
-        let (loaded, snapshot) = entries.get(&Key::new(sheet, tab, columns))?;
-        (loaded.elapsed() < TTL).then(|| snapshot.clone())
+impl Cache {
+    pub fn drop_sheet(&self, sheet: &SpreadsheetId) {
+        self.workbooks.retain(|id| id != sheet);
+        self.layouts.retain(|id| id != sheet);
+        self.snapshots.retain(|key| key.sheet != *sheet);
+    }
+}
+
+/// Values kept for 30 seconds from when they were put.
+pub struct Ttl<K, V> {
+    entries: Mutex<HashMap<K, (Instant, V)>>,
+}
+
+impl<K, V> Default for Ttl<K, V> {
+    fn default() -> Self {
+        Ttl {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V: Clone> Ttl<K, V> {
+    pub fn get(&self, key: &K) -> Option<V> {
+        let entries = self.entries.lock().expect("cache lock");
+        let (put, value) = entries.get(key)?;
+        (put.elapsed() < TTL).then(|| value.clone())
     }
 
-    pub fn put(
-        &self,
-        sheet: &SpreadsheetId,
-        tab: TabId,
-        columns: &[AllowedColumn],
-        snapshot: Arc<TabSnapshot>,
-    ) {
-        let mut entries = self.entries.lock().expect("snapshot cache lock");
-        entries.retain(|_, (loaded, _)| loaded.elapsed() < TTL);
-        entries.insert(Key::new(sheet, tab, columns), (Instant::now(), snapshot));
+    pub fn put(&self, key: K, value: V) {
+        let mut entries = self.entries.lock().expect("cache lock");
+        entries.retain(|_, (put, _)| put.elapsed() < TTL);
+        entries.insert(key, (Instant::now(), value));
     }
 
-    pub fn drop_tab(&self, sheet: &SpreadsheetId, tab: TabId) {
-        let mut entries = self.entries.lock().expect("snapshot cache lock");
-        entries.retain(|key, _| !(key.sheet == *sheet && key.tab == tab));
+    fn retain(&self, keep: impl Fn(&K) -> bool) {
+        let mut entries = self.entries.lock().expect("cache lock");
+        entries.retain(|key, _| keep(key));
     }
 }

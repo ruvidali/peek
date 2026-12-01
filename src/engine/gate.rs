@@ -54,6 +54,7 @@ impl AllowedColumn {
 
 /// One tab's named columns, each either allowed or blocked. Blank headers name nothing, so
 /// their columns cannot be reached at all.
+#[derive(Clone)]
 pub struct ColumnGate {
     columns: Vec<GatedColumn>,
 }

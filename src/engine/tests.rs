@@ -231,7 +231,8 @@ async fn agents_cannot_select_filter_or_group_by_a_blocked_column() {
 }
 
 /// Email is blocked by its header and Name by config, so neither is read below row 1. The
-/// extent probe spans only the allowed columns.
+/// extent probe spans only the allowed columns. Row 1 and the sniff cover every tab, so a
+/// query on another tab reuses them.
 #[tokio::test]
 async fn agent_column_loads_never_request_blocked_columns() {
     let f = Fixture::new();
@@ -254,8 +255,8 @@ async fn agent_column_loads_never_request_blocked_columns() {
         f.book.calls(),
         [
             "meta",
-            "get 'Accounts'!A1:Z1",
-            "get 'Accounts'!A2:C201, 'Accounts'!F2:F201",
+            "get 'Accounts'!A1:Z1, 'Schedule'!A1:Z1",
+            "get 'Accounts'!A2:C201, 'Accounts'!F2:F201, 'Schedule'!A2:A201",
             "get 'Accounts'!A2:C1000, 'Accounts'!F2:F1000",
             "extent 'Accounts'!A8:C1000, 'Accounts'!F8:F1000",
         ]
@@ -321,6 +322,38 @@ async fn revoking_a_grant_reaches_a_running_agent_on_its_next_call() {
         Err(Error::Unavailable)
     ));
     assert!(agent.list().unwrap().is_empty());
+}
+
+/// Google allows about 60 read requests a minute. An agent's usual run, list_tabs and
+/// get_headers (a describe each), then counts by two columns and the first again, reads each
+/// thing once: the describe is reused, and so are the tab's gate and each loaded column.
+#[tokio::test]
+async fn an_agent_session_reads_each_thing_from_google_once() {
+    let f = Fixture::new();
+    let agent = f.agent();
+    agent.describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(f.book.calls().len(), 5, "{:?}", f.book.calls());
+    agent.describe(&sheet("accounts")).await.unwrap();
+    let by = |column: &str| {
+        on_accounts(
+            vec![],
+            Shape::Count {
+                group_by: vec![ColumnName::new(column)],
+            },
+        )
+    };
+    for column in ["Status", "Type", "Status"] {
+        agent.query(&sheet("accounts"), by(column)).await.unwrap();
+    }
+    assert_eq!(
+        f.book.calls()[5..],
+        [
+            "get 'Accounts'!C2:C1000",
+            "extent 'Accounts'!A7:C1000, 'Accounts'!F7:F1000",
+            "get 'Accounts'!A2:A1000",
+            "extent 'Accounts'!A8:C1000, 'Accounts'!F8:F1000",
+        ]
+    );
 }
 
 #[tokio::test]

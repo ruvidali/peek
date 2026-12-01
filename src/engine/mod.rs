@@ -34,7 +34,7 @@ use crate::auth::ServiceAccountEmail;
 use crate::auth::{ServiceAccountKey, TokenSource};
 use crate::config::{Config, Grant, Home, SheetEntry};
 use backend::{Render, Sheets, TabMeta, Values};
-use cache::SnapshotCache;
+use cache::{Cache, Layout, SnapshotKey, Tab};
 use change::Check;
 use error::Hint;
 use gate::ColumnGate;
@@ -55,7 +55,7 @@ const FORMAT_ROWS: u32 = 5;
 pub struct Peek<P: Principal> {
     home: Home,
     sheets: Sheets,
-    snapshots: SnapshotCache,
+    cache: Cache,
     _principal: P,
 }
 
@@ -124,11 +124,13 @@ enum Access {
     Human(Option<SheetEntry>),
 }
 
-/// One tab's first `SCAN_ROWS` data rows, as far as this principal may read them, and the gate
-/// agents see the tab through.
+/// One tab's first `SCAN_ROWS` data rows, as far as this principal may read them, the gate
+/// agents see the tab through, and the columns formatted as dates.
 struct Scan {
+    tab: TabMeta,
     gate: ColumnGate,
     columns: Columns,
+    dates: Vec<Col>,
 }
 
 impl<P: Principal> Peek<P> {
@@ -137,7 +139,7 @@ impl<P: Principal> Peek<P> {
         Ok(Peek {
             home,
             sheets: Sheets::google(TokenSource::new(key, P::CEILING)?)?,
-            snapshots: SnapshotCache::default(),
+            cache: Cache::default(),
             _principal: principal,
         })
     }
@@ -151,7 +153,7 @@ impl<P: Principal> Peek<P> {
         Peek {
             home,
             sheets: Sheets::memory(book, P::CEILING),
-            snapshots: SnapshotCache::default(),
+            cache: Cache::default(),
             _principal: principal,
         }
     }
@@ -163,7 +165,7 @@ impl<P: Principal> Peek<P> {
         Peek {
             home,
             sheets: Sheets::google_at(base, tokens),
-            snapshots: SnapshotCache::default(),
+            cache: Cache::default(),
             _principal: principal,
         }
     }
@@ -191,34 +193,21 @@ impl<P: Principal> Peek<P> {
     }
 
     /// Every tab's grid, data row count, and typed headers, with the number formats under each
-    /// header read alongside. Each step is one request however many tabs there are.
+    /// header read alongside. Each step is one request however many tabs there are, and the
+    /// workbook is reused for 30 seconds.
     pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
         let (id, access) = self.resolve(sheet)?;
-        let meta = self.sheets.meta(&id).await?;
-        let formats: Vec<Vec<Range>> = meta
-            .tabs
-            .iter()
-            .map(|t| runs(t, every(t), 1..1 + FORMAT_ROWS))
-            .collect();
-        let format_ranges = formats.concat();
-        let (scans, dates) = tokio::try_join!(
-            self.scan(&id, &meta.tabs, &access),
-            self.sheets.date_columns(&id, &format_ranges),
-        )?;
-        let mut dates = dates.into_iter();
-        let tabs = meta
-            .tabs
-            .into_iter()
-            .zip(scans)
-            .zip(&formats)
-            .map(|((tab, scan), format)| {
-                let dates: Vec<Col> = dates.by_ref().take(format.len()).flatten().collect();
-                summarize(tab, scan, &dates, &access)
-            })
-            .collect::<Vec<_>>();
+        let book = match self.cache.workbooks.get(&id) {
+            Some(book) => book,
+            None => {
+                let book = self.read_workbook(&id, &access).await?;
+                self.cache.workbooks.put(id.clone(), book.clone());
+                book
+            }
+        };
         if P::KIND == PrincipalKind::Agent {
             let sheet = id.to_string();
-            let tabs = tabs.len();
+            let tabs = book.tabs.len();
             audit::record(
                 &self.home.audit_path(),
                 Who::Agent,
@@ -228,87 +217,153 @@ impl<P: Principal> Peek<P> {
                 },
             )?;
         }
-        Ok(Workbook {
-            id,
-            title: meta.title,
-            tabs,
-        })
+        Ok(book)
     }
 
-    /// A human's tabs are read whole in one request. An agent's take three, so no request ever
-    /// names a blocked column below its header: `agent_gates`, then the allowed columns.
-    async fn scan(
-        &self,
-        id: &SpreadsheetId,
-        tabs: &[TabMeta],
-        access: &Access,
-    ) -> Result<Vec<Scan>, Error> {
-        match access {
+    /// An agent's tabs are scanned through its layout, so no request ever names a blocked
+    /// column below its header. A human's are read whole in one request, which also yields the
+    /// layout its queries use.
+    async fn read_workbook(&self, id: &SpreadsheetId, access: &Access) -> Result<Workbook, Error> {
+        let (title, scans) = match access {
+            Access::Agent(_) => {
+                let layout = self.layout(id, access).await?;
+                let tabs: Vec<TabMeta> = layout.tabs.iter().map(|t| t.meta.clone()).collect();
+                let allowed: Vec<Vec<Range>> = layout
+                    .tabs
+                    .iter()
+                    .map(|t| runs(&t.meta, t.gate.allowed().map(|c| c.col()), 1..1 + SCAN_ROWS))
+                    .collect();
+                let (columns, dates) =
+                    tokio::try_join!(self.read_columns(id, &allowed), self.dates(id, &tabs))?;
+                let scans = layout
+                    .tabs
+                    .iter()
+                    .zip(columns)
+                    .zip(dates)
+                    .map(|((t, columns), dates)| Scan {
+                        tab: t.meta.clone(),
+                        gate: t.gate.clone(),
+                        columns,
+                        dates,
+                    })
+                    .collect();
+                (layout.title.clone(), scans)
+            }
             Access::Human(entry) => {
-                let windows: Vec<Vec<Range>> = tabs
+                let meta = self.sheets.meta(id).await?;
+                let windows: Vec<Vec<Range>> = meta
+                    .tabs
                     .iter()
                     .map(|t| runs(t, every(t), 0..1 + SCAN_ROWS))
                     .collect();
-                let reads = self.get_grouped(id, &windows).await?;
-                Ok(reads
-                    .into_iter()
-                    .map(|read| {
-                        let rows = read.into_iter().next().unwrap_or_default();
-                        let (header, data) = match rows.split_first() {
-                            Some((header, data)) => (header.as_slice(), data),
-                            None => (&[][..], &[][..]),
-                        };
-                        let columns = model::columns(Col(0), data);
-                        let gate = ColumnGate::for_agent(header, entry.as_ref()).sniff(&columns);
-                        Scan { gate, columns }
-                    })
-                    .collect())
+                let (reads, dates) =
+                    tokio::try_join!(self.get_grouped(id, &windows), self.dates(id, &meta.tabs))?;
+                let mut tabs = Vec::new();
+                let mut scans = Vec::new();
+                for ((tab, read), dates) in meta.tabs.into_iter().zip(reads).zip(dates) {
+                    let rows = read.into_iter().next().unwrap_or_default();
+                    let (header, data) = match rows.split_first() {
+                        Some((header, data)) => (header.as_slice(), data),
+                        None => (&[][..], &[][..]),
+                    };
+                    let columns = model::columns(Col(0), data);
+                    let gate = ColumnGate::for_agent(header, entry.as_ref()).sniff(&columns);
+                    tabs.push(Tab {
+                        meta: tab.clone(),
+                        gate: ColumnGate::for_human(header),
+                    });
+                    scans.push(Scan {
+                        tab,
+                        gate,
+                        columns,
+                        dates,
+                    });
+                }
+                let layout = Layout {
+                    title: meta.title.clone(),
+                    tabs,
+                };
+                self.cache.layouts.put(id.clone(), Arc::new(layout));
+                (meta.title, scans)
             }
-            Access::Agent(entry) => {
-                let gates = self.agent_gates(id, tabs, entry).await?;
-                let allowed: Vec<Vec<Range>> = tabs
-                    .iter()
-                    .zip(&gates)
-                    .map(|(t, gate)| runs(t, gate.allowed().map(|c| c.col()), 1..1 + SCAN_ROWS))
-                    .collect();
-                let columns = self.read_columns(id, &allowed).await?;
-                Ok(gates
-                    .into_iter()
-                    .zip(columns)
-                    .map(|(gate, columns)| Scan { gate, columns })
-                    .collect())
-            }
+        };
+        Ok(Workbook {
+            id: id.clone(),
+            title,
+            tabs: scans.into_iter().map(|s| summarize(s, access)).collect(),
+        })
+    }
+
+    /// Per tab, the columns whose first data rows carry a date, time, or date-time format.
+    async fn dates(&self, id: &SpreadsheetId, tabs: &[TabMeta]) -> Result<Vec<Vec<Col>>, Error> {
+        let formats: Vec<Vec<Range>> = tabs
+            .iter()
+            .map(|t| runs(t, every(t), 1..1 + FORMAT_ROWS))
+            .collect();
+        let mut dates = self
+            .sheets
+            .date_columns(id, &formats.concat())
+            .await?
+            .into_iter();
+        Ok(formats
+            .iter()
+            .map(|f| dates.by_ref().take(f.len()).flatten().collect())
+            .collect())
+    }
+
+    /// The sheet's tabs and the gate each one's columns resolve through, reused for 30
+    /// seconds. Reading them takes meta and row 1, and for an agent the sniff rows of the
+    /// columns no header or config rule decided.
+    async fn layout(&self, id: &SpreadsheetId, access: &Access) -> Result<Arc<Layout>, Error> {
+        if let Some(layout) = self.cache.layouts.get(id) {
+            return Ok(layout);
         }
+        let meta = self.sheets.meta(id).await?;
+        let gates = match access {
+            Access::Agent(entry) => self.agent_gates(id, &meta.tabs, entry).await?,
+            Access::Human(_) => self
+                .headers(id, &meta.tabs)
+                .await?
+                .iter()
+                .map(|header| ColumnGate::for_human(header))
+                .collect(),
+        };
+        let tabs = meta
+            .tabs
+            .into_iter()
+            .zip(gates)
+            .map(|(meta, gate)| Tab { meta, gate })
+            .collect();
+        let layout = Arc::new(Layout {
+            title: meta.title,
+            tabs,
+        });
+        self.cache.layouts.put(id.clone(), layout.clone());
+        Ok(layout)
     }
 
     /// Rows or counts from one tab. Columns pass through the contact-column gate, and only the
     /// columns the query touches are loaded. An agent's gate is read so that no request names a
     /// blocked column below its header, past the sniff. Every query ranges over the tab's data
     /// extent, the last row any column this principal may read fills, so grouped and bare
-    /// counts agree. The loaded snapshot is reused for 30 seconds by any query touching the
-    /// same columns.
+    /// counts agree. The sheet's layout and the loaded snapshot are reused for 30 seconds, the
+    /// snapshot by any query touching the same columns.
     pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
         let (id, access) = self.resolve(sheet)?;
-        let tab = find_tab(self.sheets.meta(&id).await?.tabs, &query.tab)?;
-        let tabs = std::slice::from_ref(&tab);
-        let (gate, readable): (ColumnGate, Vec<Col>) = match &access {
-            Access::Agent(entry) => {
-                let gate = self.agent_gates(&id, tabs, entry).await?.remove(0);
-                let allowed = gate.allowed().map(|c| c.col()).collect();
-                (gate, allowed)
-            }
-            Access::Human(_) => {
-                let header = self.headers(&id, tabs).await?.remove(0);
-                (ColumnGate::for_human(&header), every(&tab).collect())
-            }
+        let layout = self.layout(&id, &access).await?;
+        let i = tab_index(layout.tabs.iter().map(|t| &t.meta.title), &query.tab)?;
+        let Tab { meta: tab, gate } = &layout.tabs[i];
+        let readable: Vec<Col> = match &access {
+            Access::Agent(_) => gate.allowed().map(|c| c.col()).collect(),
+            Access::Human(_) => every(tab).collect(),
         };
-        let plan = Plan::resolve(query.filters, query.shape, &gate)?;
-        let snapshot = match self.snapshots.get(&id, tab.id, plan.columns()) {
+        let plan = Plan::resolve(query.filters, query.shape, gate)?;
+        let key = SnapshotKey::new(&id, tab.id, plan.columns());
+        let snapshot = match self.cache.snapshots.get(&key) {
             Some(snapshot) => snapshot,
             None => {
-                let snapshot = Arc::new(self.load(&id, &tab, &plan, &readable).await?);
-                self.snapshots
-                    .put(&id, tab.id, plan.columns(), snapshot.clone());
+                let snapshot = Arc::new(self.load(&id, tab, &plan, &readable).await?);
+                self.cache.snapshots.put(key, snapshot.clone());
                 snapshot
             }
         };
@@ -566,8 +621,8 @@ impl Peek<Human> {
                 ApplyOutcome::Applied { cells }
             }
         };
-        // Stale means the tab changed too, so every outcome drops what was cached for it.
-        self.snapshots.drop_tab(id, tab.id);
+        // Stale means the tab changed too, so every outcome drops what was cached for the sheet.
+        self.cache.drop_sheet(id);
         Ok(outcome)
     }
 }
@@ -639,13 +694,18 @@ fn runs(
         .collect()
 }
 
-fn summarize(tab: TabMeta, scan: Scan, dates: &[Col], access: &Access) -> TabSummary {
-    let kind = |col: Col| match ColumnKind::of(scan.columns.get(&col).into_iter().flatten()) {
+fn summarize(scan: Scan, access: &Access) -> TabSummary {
+    let Scan {
+        tab,
+        gate,
+        columns: scanned,
+        dates,
+    } = scan;
+    let kind = |col: Col| match ColumnKind::of(scanned.get(&col).into_iter().flatten()) {
         ColumnKind::Number if dates.contains(&col) => ColumnKind::Date,
         kind => kind,
     };
-    let columns = scan
-        .gate
+    let columns = gate
         .columns()
         .iter()
         .map(|c| ColumnInfo {
@@ -661,7 +721,7 @@ fn summarize(tab: TabMeta, scan: Scan, dates: &[Col], access: &Access) -> TabSum
             },
         })
         .collect();
-    let counted = scan.columns.values().map(Vec::len).max().unwrap_or(0) as u32;
+    let counted = scanned.values().map(Vec::len).max().unwrap_or(0) as u32;
     let data_rows = if counted == SCAN_ROWS && tab.grid.rows > 1 + SCAN_ROWS {
         RowCount::AtLeast(counted)
     } else {
