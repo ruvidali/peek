@@ -1,6 +1,318 @@
+//! The one way to read a sheet. The TUI and the MCP server each hold a `Peek<P>` and call
+//! these methods. Neither touches `backend`, `gate`, or `query`, which are private modules.
+//!
+//! Every method runs one spine: resolve the ref against a fresh read of `config.toml`, do the
+//! backend I/O, then hand what came back to pure functions.
+
 mod a1;
+mod backend;
 mod digest;
 mod error;
 mod gate;
 pub mod model;
+mod principal;
 mod query;
+#[cfg(test)]
+mod tests;
+
+pub use error::Error;
+pub use gate::BlockReason;
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "the TUI and MCP surfaces import these next")
+)]
+pub use principal::{Agent, Human, Principal};
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "the TUI and MCP surfaces import these next")
+)]
+pub use query::{Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, Scalar, Shape};
+
+use crate::auth::ServiceAccountEmail;
+use crate::config::{Config, Grant, Home, SheetEntry};
+use backend::{Sheets, TabMeta, Values};
+use error::Hint;
+use gate::ColumnGate;
+use model::{
+    Alias, Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Range, Rect, Row, RowCount,
+    SpreadsheetId, SpreadsheetRef, TabId, TabTitle,
+};
+use principal::PrincipalKind;
+use query::{Plan, TabSnapshot};
+
+/// Data rows `describe` reads per tab. Past this, a tab's count is `AtLeast`.
+const SCAN_ROWS: u32 = 5_000;
+
+pub struct Peek<P: Principal> {
+    home: Home,
+    sheets: Sheets,
+    _principal: P,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub alias: Alias,
+    pub id: SpreadsheetId,
+    pub agent: Grant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workbook {
+    pub id: SpreadsheetId,
+    pub title: String,
+    pub tabs: Vec<TabSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabSummary {
+    pub id: TabId,
+    pub title: TabTitle,
+    pub index: u32,
+    pub grid: GridSize,
+    pub data_rows: RowCount,
+    pub columns: Vec<ColumnInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnInfo {
+    pub name: ColumnName,
+    pub col: Col,
+    pub access: ColumnAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnAccess {
+    Open(ColumnKind),
+    /// The caller sees the name and nothing else.
+    Blocked(BlockReason),
+}
+
+/// What this principal may do with one resolved spreadsheet. An agent's access carries its
+/// registry entry, because agents reach only registered sheets.
+enum Access {
+    Agent(SheetEntry),
+    Human,
+}
+
+impl Access {
+    fn gate(&self, header: &[Cell], sample: &[Vec<Cell>]) -> ColumnGate {
+        match self {
+            Access::Agent(sheet) => ColumnGate::for_agent(header, sample, sheet),
+            Access::Human => ColumnGate::for_human(header),
+        }
+    }
+}
+
+impl<P: Principal> Peek<P> {
+    #[cfg(test)]
+    fn with_memory(home: Home, book: std::sync::Arc<backend::memory::Book>, principal: P) -> Self {
+        Peek {
+            home,
+            sheets: Sheets::memory(book, P::CEILING),
+            _principal: principal,
+        }
+    }
+
+    pub fn service_account(&self) -> &ServiceAccountEmail {
+        self.sheets.service_account()
+    }
+
+    /// Registered spreadsheets this principal may see. Agents see only `agent = "read"`.
+    pub fn list(&self) -> Result<Vec<Listed>, Error> {
+        let config = Config::load(&self.home)?;
+        let listed = config.sheets().iter().filter(|s| visible::<P>(s));
+        Ok(listed
+            .map(|s| Listed {
+                alias: s.alias.clone(),
+                id: s.id.clone(),
+                agent: s.agent,
+            })
+            .collect())
+    }
+
+    /// Every tab's grid, data row count, and typed headers. Two requests however many tabs
+    /// there are: the metadata, then one batch read of each tab's first `SCAN_ROWS` data rows.
+    pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
+        let (id, access) = self.resolve(sheet)?;
+        let meta = self.sheets.meta(&id).await?;
+        let windows: Vec<Option<Range>> = meta
+            .tabs
+            .iter()
+            .map(|t| top_rows(t, SCAN_ROWS + 1))
+            .collect();
+        let ranges: Vec<Range> = windows.iter().flatten().cloned().collect();
+        let mut values = self.sheets.get(&id, &ranges).await?.into_iter();
+        let tabs = meta
+            .tabs
+            .into_iter()
+            .zip(windows)
+            .map(|(tab, window)| {
+                let rows = window
+                    .as_ref()
+                    .and_then(|_| values.next())
+                    .unwrap_or_default();
+                summarize(tab, &rows, window.map_or(0, |w| w.rect.height()), &access)
+            })
+            .collect();
+        Ok(Workbook {
+            id,
+            title: meta.title,
+            tabs,
+        })
+    }
+
+    /// Rows or counts from one tab. Columns pass through the contact-column gate, and only the
+    /// columns the query touches are loaded. For agents, blocked columns appear in exactly one
+    /// request: the header plus a sniff sample of the first 200 data rows.
+    pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
+        let (id, access) = self.resolve(sheet)?;
+        let tab = find_tab(self.sheets.meta(&id).await?.tabs, &query.tab)?;
+        let head = match top_rows(&tab, gate::SNIFF_CELLS as u32 + 1) {
+            Some(window) => self
+                .sheets
+                .get(&id, &[window])
+                .await?
+                .pop()
+                .unwrap_or_default(),
+            None => Values::new(),
+        };
+        let (header, sample) = split_header(&head);
+        let plan = Plan::resolve(query.filters, query.shape, &access.gate(header, sample))?;
+        let ranges: Option<Vec<Range>> = plan
+            .columns()
+            .iter()
+            .map(|c| column_below_header(&tab, c.col()))
+            .collect();
+        let loaded = match ranges {
+            Some(ranges) if !ranges.is_empty() => self.sheets.get(&id, &ranges).await?,
+            _ => vec![Values::new(); plan.columns().len()],
+        };
+        let columns = plan
+            .columns()
+            .iter()
+            .cloned()
+            .zip(loaded.into_iter().map(first_cells))
+            .collect();
+        query::run(&TabSnapshot::new(columns), &plan)
+    }
+
+    fn resolve(&self, sheet: &SpreadsheetRef) -> Result<(SpreadsheetId, Access), Error> {
+        let config = Config::load(&self.home)?;
+        let visible: Vec<&SheetEntry> =
+            config.sheets().iter().filter(|s| visible::<P>(s)).collect();
+        let id = match sheet {
+            SpreadsheetRef::Id(id) => id.clone(),
+            SpreadsheetRef::Alias(alias) => match visible.iter().find(|s| &s.alias == alias) {
+                Some(entry) => entry.id.clone(),
+                None => {
+                    let hint = Hint::new(alias.as_str(), visible.iter().map(|s| s.alias.as_str()));
+                    return Err(Error::UnknownAlias {
+                        alias: alias.clone(),
+                        hint,
+                    });
+                }
+            },
+        };
+        match P::KIND {
+            PrincipalKind::Human => Ok((id, Access::Human)),
+            PrincipalKind::Agent => {
+                let entry = visible
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .ok_or(Error::Unavailable)?;
+                Ok((id, Access::Agent(entry.clone())))
+            }
+        }
+    }
+}
+
+fn visible<P: Principal>(sheet: &SheetEntry) -> bool {
+    P::KIND == PrincipalKind::Human || sheet.agent == Grant::Read
+}
+
+fn find_tab(tabs: Vec<TabMeta>, title: &TabTitle) -> Result<TabMeta, Error> {
+    let wanted = title.as_str().to_lowercase();
+    let hint = Hint::new(title.as_str(), tabs.iter().map(|t| t.title.as_str()));
+    tabs.into_iter()
+        .find(|t| t.title.as_str().to_lowercase() == wanted)
+        .ok_or_else(|| Error::TabNotFound {
+            tab: title.clone(),
+            hint,
+        })
+}
+
+/// The first `n` rows across the full width, clipped to the grid. `None` for an empty grid.
+fn top_rows(tab: &TabMeta, n: u32) -> Option<Range> {
+    let rect = Rect::new(
+        CellRef {
+            row: Row(0),
+            col: Col(0),
+        },
+        n.min(tab.grid.rows),
+        tab.grid.cols,
+    )?;
+    Some(Range {
+        tab: tab.title.clone(),
+        rect,
+    })
+}
+
+/// One column from row 2 to the bottom of the grid.
+fn column_below_header(tab: &TabMeta, col: Col) -> Option<Range> {
+    let rect = Rect::new(
+        CellRef { row: Row(1), col },
+        tab.grid.rows.saturating_sub(1),
+        1,
+    )?;
+    Some(Range {
+        tab: tab.title.clone(),
+        rect,
+    })
+}
+
+/// Row 1, and the data rows below it.
+fn split_header(rows: &[Vec<Cell>]) -> (&[Cell], &[Vec<Cell>]) {
+    rows.split_first()
+        .map_or((&[], &[]), |(header, data)| (header.as_slice(), data))
+}
+
+fn first_cells(column: Values) -> Vec<Cell> {
+    column
+        .into_iter()
+        .map(|row| row.into_iter().next().unwrap_or(Cell::Empty))
+        .collect()
+}
+
+fn summarize(tab: TabMeta, rows: &[Vec<Cell>], window_rows: u32, access: &Access) -> TabSummary {
+    let (header, data) = split_header(rows);
+    let columns = access
+        .gate(header, data)
+        .columns()
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name.clone(),
+            col: c.col,
+            access: match c.blocked {
+                Some(reason) => ColumnAccess::Blocked(reason),
+                None => ColumnAccess::Open(ColumnKind::of(
+                    data.iter().filter_map(|r| r.get(c.col.0 as usize)),
+                )),
+            },
+        })
+        .collect();
+    let counted = data.len() as u32;
+    let filled_window = rows.len() as u32 == window_rows && tab.grid.rows > window_rows;
+    let data_rows = if filled_window {
+        RowCount::AtLeast(counted)
+    } else {
+        RowCount::Exact(counted)
+    };
+    TabSummary {
+        id: tab.id,
+        title: tab.title,
+        index: tab.index,
+        grid: tab.grid,
+        data_rows,
+        columns,
+    }
+}

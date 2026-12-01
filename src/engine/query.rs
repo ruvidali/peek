@@ -4,12 +4,20 @@
 use super::digest::{self, Digest};
 use super::error::Error;
 use super::gate::{AllowedColumn, ColumnGate};
-use super::model::{Cell, ColumnName, ParseError, Row};
+use super::model::{Cell, ColumnName, ParseError, Row, TabTitle};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 
 pub const MAX_GROUPS: usize = 200;
+
+/// What a caller asks of one tab, with columns named as typed.
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub tab: TabTitle,
+    pub filters: Vec<Filter>,
+    pub shape: Shape,
+}
 
 #[derive(Clone, Debug)]
 pub struct Filter<C = ColumnName> {
@@ -221,6 +229,7 @@ impl fmt::Display for Cursor {
 pub struct Plan {
     filters: Vec<Filter<AllowedColumn>>,
     shape: Shape<AllowedColumn>,
+    load: Vec<AllowedColumn>,
 }
 
 impl Plan {
@@ -231,7 +240,7 @@ impl Plan {
                 .map(|n| gate.resolve(n))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let filters = filters
+        let filters: Vec<Filter<AllowedColumn>> = filters
             .into_iter()
             .map(|f| {
                 Ok(Filter {
@@ -261,22 +270,30 @@ impl Plan {
                 group_by: names(group_by)?,
             },
         };
-        Ok(Plan { filters, shape })
-    }
-
-    /// Each column the plan reads, once, in first-use order. The snapshot loads exactly these.
-    pub fn columns(&self) -> Vec<AllowedColumn> {
-        let shaped = match &self.shape {
+        let shaped = match &shape {
             Shape::Rows { select, .. } => select,
             Shape::Count { group_by } => group_by,
         };
-        let mut columns: Vec<AllowedColumn> = Vec::new();
-        for c in self.filters.iter().map(|f| &f.column).chain(shaped) {
-            if !columns.contains(c) {
-                columns.push(c.clone());
+        let mut load: Vec<AllowedColumn> = Vec::new();
+        for c in filters.iter().map(|f| &f.column).chain(shaped) {
+            if !load.contains(c) {
+                load.push(c.clone());
             }
         }
-        columns
+        // A bare count reads no column but still has to find where the data ends.
+        if load.is_empty() {
+            load = gate.allowed().collect();
+        }
+        Ok(Plan {
+            filters,
+            shape,
+            load,
+        })
+    }
+
+    /// The columns the snapshot must hold: each one the plan reads, in first-use order.
+    pub fn columns(&self) -> &[AllowedColumn] {
+        &self.load
     }
 }
 
@@ -523,12 +540,14 @@ mod tests {
         ColumnGate::for_human(&header())
     }
 
-    fn snapshot(gate: &ColumnGate, rows: &[Vec<Cell>]) -> TabSnapshot {
-        let columns = gate
-            .allowed()
+    /// Loads what the facade loads: exactly `plan.columns()`.
+    fn snapshot(plan: &Plan, rows: &[Vec<Cell>]) -> TabSnapshot {
+        let columns = plan
+            .columns()
+            .iter()
             .map(|c| {
                 let cells = rows.iter().map(|r| r[c.col().0 as usize].clone()).collect();
-                (c, cells)
+                (c.clone(), cells)
             })
             .collect();
         TabSnapshot::new(columns)
@@ -577,7 +596,7 @@ mod tests {
         (filters, shape): (Vec<Filter>, Shape),
     ) -> Result<QueryResult, Error> {
         let plan = Plan::resolve(filters, shape, gate)?;
-        run(&snapshot(gate, rows), &plan)
+        run(&snapshot(&plan, rows), &plan)
     }
 
     fn page(result: Result<QueryResult, Error>) -> RowsPage {
@@ -801,7 +820,7 @@ mod tests {
         };
         let cursor = page(first(&accounts(), &["Type"], None)).next;
         let mut edited = accounts();
-        edited[0][1] = Cell::Number(-49.0);
+        edited[0][0] = Cell::from("Retail");
         assert!(matches!(
             first(&edited, &["Type"], cursor.clone()),
             Err(Error::CursorExpired)

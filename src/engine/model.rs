@@ -83,6 +83,12 @@ impl Alias {
     }
 }
 
+impl Alias {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for Alias {
     type Error = ParseError;
     fn try_from(s: String) -> Result<Self, ParseError> {
@@ -114,6 +120,10 @@ impl SpreadsheetRef {
             })
     }
 }
+
+/// Google's numeric `sheetId`. Stable across renames, unlike the title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(pub i32);
 
 /// Tab title as Google stores it: may hold spaces, quotes, `!`. Only `a1::format` quotes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -382,6 +392,15 @@ impl GridSize {
     pub fn contains(&self, rect: &Rect) -> bool {
         rect.bottom <= self.rows && rect.right <= self.cols
     }
+}
+
+/// Rows holding data below the header. `GridSize` is reported separately and never used as a
+/// data count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowCount {
+    Exact(u32),
+    /// The scan budget ran out before the data did.
+    AtLeast(u32),
 }
 
 /// What a column's non-empty cells hold.

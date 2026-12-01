@@ -8,7 +8,7 @@ use super::model::{Cell, Col, ColumnName};
 use crate::config::SheetEntry;
 
 /// The sniff reads at most this many non-empty cells per column.
-const SNIFF_CELLS: usize = 200;
+pub const SNIFF_CELLS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockReason {
