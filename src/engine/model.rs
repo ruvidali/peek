@@ -156,6 +156,10 @@ impl ColumnName {
         (!text.is_empty()).then_some(ColumnName(text))
     }
 
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(crate) fn matches(&self, other: &str) -> bool {
         self.0.trim().to_lowercase() == other.trim().to_lowercase()
     }
@@ -276,6 +280,12 @@ pub enum Cell {
     Bool(bool),
     Number(f64),
     Text(String),
+}
+
+impl Cell {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Cell::Empty)
+    }
 }
 
 impl From<&str> for Cell {
