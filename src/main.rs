@@ -14,6 +14,7 @@ mod engine;
 mod mcp;
 mod net;
 mod text;
+mod tui;
 
 use std::process::ExitCode;
 

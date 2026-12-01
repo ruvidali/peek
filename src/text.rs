@@ -43,6 +43,19 @@ pub fn quoted(raw: &str) -> String {
     out
 }
 
+/// `1204` as `1,204`.
+pub fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn neutralize(c: char) -> char {
     match c {
         '\t' | '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
@@ -75,6 +88,19 @@ mod tests {
             SafeText::new("Balance\n(USD)\r\n\tnet\u{2028}").as_str(),
             "Balance (USD)   net "
         );
+    }
+
+    #[test]
+    fn counts_are_grouped_by_thousands() {
+        let cases = [
+            (0, "0"),
+            (999, "999"),
+            (1_204, "1,204"),
+            (166_001, "166,001"),
+        ];
+        for (n, shown) in cases {
+            assert_eq!(grouped(n), shown);
+        }
     }
 
     #[test]

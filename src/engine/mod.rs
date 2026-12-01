@@ -27,7 +27,8 @@ pub use error::Error;
 pub use gate::BlockReason;
 pub use principal::{Agent, Human, Principal};
 pub use query::{
-    Counts, Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, RowsPage, Scalar, Shape,
+    Counts, Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, RowValues, RowsPage,
+    Scalar, Shape,
 };
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
 fastrand = "2.5.0"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "form", "query", "gzip", "json"] }
 rmcp = { version = "=3.12.0", default-features = false, features = ["server", "macros", "transport-io"] }
 rustix = { version = "1.1.6", features = ["process"] }
@@ -21,6 +22,7 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "sync"] }
 toml = "1.2.3"
+unicode-width = "0.2"
 
 [dev-dependencies]
 proptest = "1.12.0"

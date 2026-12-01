@@ -10,7 +10,7 @@ use crate::engine::model::{
 };
 use crate::engine::{Agent, BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
 use crate::mcp::{self, ServeError};
-use crate::text::SafeText;
+use crate::text::{SafeText, grouped};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -447,18 +447,6 @@ fn at_terminal() -> Result<Human, CliError> {
     Human::at_terminal().ok_or(CliError::NotATerminal)
 }
 
-fn grouped(n: u32) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    out
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
     #[error(
@@ -550,19 +538,6 @@ mod tests {
                 "  row 1 has no headers, so agents can name no column",
             ]
         );
-    }
-
-    #[test]
-    fn counts_are_grouped_by_thousands() {
-        let cases = [
-            (0, "0"),
-            (999, "999"),
-            (1_204, "1,204"),
-            (166_001, "166,001"),
-        ];
-        for (n, shown) in cases {
-            assert_eq!(grouped(n), shown);
-        }
     }
 
     #[test]
