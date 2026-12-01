@@ -15,6 +15,7 @@ pub struct Book {
     email: ServiceAccountEmail,
     sheets: Mutex<HashMap<SpreadsheetId, Vec<MemTab>>>,
     calls: Mutex<Vec<String>>,
+    reads: Mutex<Vec<Range>>,
 }
 
 struct MemTab {
@@ -30,6 +31,7 @@ impl Book {
                 .expect("a literal service-account address"),
             sheets: Mutex::default(),
             calls: Mutex::default(),
+            reads: Mutex::default(),
         }
     }
 
@@ -114,6 +116,11 @@ impl Book {
         self.calls.lock().expect("calls lock").clone()
     }
 
+    /// Every range whose cells a request asked Google to send, by `get` or `extent`.
+    pub fn value_reads(&self) -> Vec<Range> {
+        self.reads.lock().expect("reads lock").clone()
+    }
+
     pub fn email(&self) -> &ServiceAccountEmail {
         &self.email
     }
@@ -131,6 +138,7 @@ impl Book {
     pub fn get(&self, id: &SpreadsheetId, ranges: &[Range]) -> Result<Vec<Values>, Error> {
         let a1: Vec<String> = ranges.iter().map(Range::to_string).collect();
         self.record(format!("get {}", a1.join(", ")));
+        self.read(ranges);
         let mut sheets = self.sheets.lock().expect("book lock");
         ranges
             .iter()
@@ -179,20 +187,25 @@ impl Book {
             .collect()
     }
 
-    pub fn extent(&self, id: &SpreadsheetId, range: &Range) -> Result<u32, Error> {
-        self.record(format!("extent {range}"));
+    pub fn extent(&self, id: &SpreadsheetId, ranges: &[Range]) -> Result<u32, Error> {
+        let a1: Vec<String> = ranges.iter().map(Range::to_string).collect();
+        self.record(format!("extent {}", a1.join(", ")));
+        self.read(ranges);
         let mut sheets = self.sheets.lock().expect("book lock");
-        let tab = self.tab_for(&mut sheets, id, range)?;
-        let (from, to) = (range.rect.top_left(), range.rect.bottom_right());
-        let last = tab
-            .cells
-            .keys()
-            .filter(|&&(r, c)| {
-                (from.row.0..=to.row.0).contains(&r) && (from.col.0..=to.col.0).contains(&c)
-            })
-            .map(|&(r, _)| r - from.row.0 + 1)
-            .max();
-        Ok(last.unwrap_or(0))
+        let mut last = 0;
+        for range in ranges {
+            let tab = self.tab_for(&mut sheets, id, range)?;
+            let (from, to) = (range.rect.top_left(), range.rect.bottom_right());
+            let filled = tab
+                .cells
+                .keys()
+                .filter(|&&(r, c)| {
+                    (from.row.0..=to.row.0).contains(&r) && (from.col.0..=to.col.0).contains(&c)
+                })
+                .map(|&(r, _)| r - from.row.0 + 1);
+            last = filled.fold(last, u32::max);
+        }
+        Ok(last)
     }
 
     /// Stores what was sent as is. A formula is kept as its text, which is what a
@@ -250,6 +263,13 @@ impl Book {
         Error::NotShared {
             email: self.email.clone(),
         }
+    }
+
+    fn read(&self, ranges: &[Range]) {
+        self.reads
+            .lock()
+            .expect("reads lock")
+            .extend_from_slice(ranges);
     }
 
     fn record(&self, call: String) {

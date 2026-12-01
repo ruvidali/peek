@@ -158,21 +158,27 @@ impl Google {
             .collect())
     }
 
-    /// Google leaves trailing empty rows out of a read, so the row count is the extent. Cells
-    /// deserialize into `IgnoredAny`, so no value is ever decoded.
-    pub async fn extent(&self, id: &SpreadsheetId, range: &Range) -> Result<u32, Error> {
-        let url = self.url(id, &["values", &range.to_string()]);
+    /// Google leaves trailing empty rows out of a read, so the longest range's row count is
+    /// the extent. The response's `range` cannot stand in: it echoes the range requested, not
+    /// the filled part. Cells deserialize into `IgnoredAny`, so no value is ever decoded.
+    pub async fn extent(&self, id: &SpreadsheetId, ranges: &[Range]) -> Result<u32, Error> {
+        let url = self.url(id, &["values:batchGet"]);
+        let mut query: Vec<(&str, String)> = vec![
+            ("majorDimension", "ROWS".to_owned()),
+            ("valueRenderOption", "UNFORMATTED_VALUE".to_owned()),
+            ("fields", "valueRanges.values".to_owned()),
+        ];
+        query.extend(ranges.iter().map(|r| ("ranges", r.to_string())));
         let body = self
-            .send(Scope::ReadOnly, |http| {
-                http.get(url.clone()).query(&[
-                    ("majorDimension", "ROWS"),
-                    ("valueRenderOption", "UNFORMATTED_VALUE"),
-                    ("fields", "values"),
-                ])
-            })
+            .send(Scope::ReadOnly, |http| http.get(url.clone()).query(&query))
             .await?;
         let wire: ExtentWire = decode(&body)?;
-        Ok(wire.values.len() as u32)
+        Ok(wire
+            .value_ranges
+            .iter()
+            .map(|r| r.values.len() as u32)
+            .max()
+            .unwrap_or(0))
     }
 
     pub async fn put(
@@ -418,7 +424,14 @@ struct NumberFormatWire {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ExtentWire {
+    #[serde(default)]
+    value_ranges: Vec<RowsWire>,
+}
+
+#[derive(Deserialize)]
+struct RowsWire {
     #[serde(default)]
     values: Vec<IgnoredAny>,
 }
@@ -761,33 +774,43 @@ mod tests {
         assert_eq!(dates, [vec![Col(1), Col(2), Col(4)], vec![]]);
     }
 
+    /// The longest range's rows count, and a range with no values is an object without them.
     #[tokio::test]
     async fn the_extent_counts_rows_through_the_last_filled_one() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(format!("{SHEET}/values/'Accounts'!A8:Z1000")))
+            .and(path(format!("{SHEET}/values:batchGet")))
+            .and(query_param("fields", "valueRanges.values"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "values": [["a@example.com"], [], ["", "", "x", {"unexpected": "shape"}]]
+                "valueRanges": [
+                    {"values": [["x"], [], ["", "", "y", {"unexpected": "shape"}]]},
+                    {},
+                    {"values": [[1]]}
+                ]
             })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("{SHEET}/values/'Empty'!A2:Z1000")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
             .mount(&server)
             .await;
         let g = google(&server, Scope::ReadOnly).await;
+        let ranges = [
+            range("Accounts", 7, 0, 993, 2),
+            range("Accounts", 7, 4, 993, 1),
+            range("Accounts", 7, 6, 993, 20),
+        ];
+        assert_eq!(g.extent(&id(), &ranges).await.unwrap(), 3);
+        let sent: Vec<String> = server.received_requests().await.unwrap()[0]
+            .url
+            .query_pairs()
+            .filter(|(k, _)| k == "ranges")
+            .map(|(_, v)| v.into_owned())
+            .collect();
         assert_eq!(
-            g.extent(&id(), &range("Accounts", 7, 0, 993, 26))
-                .await
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            g.extent(&id(), &range("Empty", 1, 0, 999, 26))
-                .await
-                .unwrap(),
-            0
+            sent,
+            [
+                "'Accounts'!A8:B1000",
+                "'Accounts'!E8:E1000",
+                "'Accounts'!G8:Z1000"
+            ]
         );
     }
 

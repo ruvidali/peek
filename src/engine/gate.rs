@@ -4,7 +4,7 @@
 //! `count(filters: [Email eq x])` would otherwise be an oracle for contact data.
 
 use super::error::{Error, Hint};
-use super::model::{Cell, Col, ColumnName};
+use super::model::{Cell, Col, ColumnName, Columns};
 use crate::config::SheetEntry;
 
 /// The sniff reads at most this many non-empty cells per column.
@@ -58,48 +58,81 @@ pub struct ColumnGate {
     columns: Vec<GatedColumn>,
 }
 
+enum Rule {
+    Blocked(BlockReason),
+    Allowed,
+    Sniff,
+}
+
+/// An agent's gate with the header and config rules applied and the email sniff still to run.
+/// Only `sniff` makes a `ColumnGate` of it, so no column resolves before it has been sniffed.
+pub struct Unsniffed {
+    columns: Vec<(ColumnName, Col, Rule)>,
+}
+
+impl Unsniffed {
+    /// The columns no header pattern or config rule decided. Only these are read for the sniff.
+    pub fn to_sniff(&self) -> impl Iterator<Item = Col> + '_ {
+        self.columns
+            .iter()
+            .filter(|(_, _, rule)| matches!(rule, Rule::Sniff))
+            .map(|&(_, col, _)| col)
+    }
+
+    /// `sample` holds the first data rows of at least the `to_sniff` columns.
+    pub fn sniff(self, sample: &Columns) -> ColumnGate {
+        let columns = self
+            .columns
+            .into_iter()
+            .map(|(name, col, rule)| {
+                let blocked = match rule {
+                    Rule::Blocked(reason) => Some(reason),
+                    Rule::Allowed => None,
+                    Rule::Sniff => sample
+                        .get(&col)
+                        .is_some_and(|cells| has_email_values(cells))
+                        .then_some(BlockReason::EmailValues),
+                };
+                GatedColumn { name, col, blocked }
+            })
+            .collect();
+        ColumnGate { columns }
+    }
+}
+
 impl ColumnGate {
-    /// `sample` is the data rows below the header, in sheet order, for the email sniff.
     /// `sheet` is the registry entry, whose column lists override the built-in rules. An
     /// unregistered sheet has none.
-    pub fn for_agent(header: &[Cell], sample: &[Vec<Cell>], sheet: Option<&SheetEntry>) -> Self {
+    pub fn for_agent(header: &[Cell], sheet: Option<&SheetEntry>) -> Unsniffed {
         let lists = |pick: fn(&SheetEntry) -> &[ColumnName]| sheet.map_or(&[][..], pick);
         let (blocked, unblocked) = (
             lists(|s| &s.blocked_columns),
             lists(|s| &s.unblocked_columns),
         );
-        Self::build(header, |name, col| {
-            let listed = |list: &[ColumnName]| list.iter().any(|n| n.matches(name.as_str()));
-            if listed(blocked) {
-                Some(BlockReason::Configured)
-            } else if listed(unblocked) {
-                None
-            } else if is_contact_header(name.as_str()) {
-                Some(BlockReason::ContactHeader)
-            } else if has_email_values(sample, col) {
-                Some(BlockReason::EmailValues)
-            } else {
-                None
-            }
-        })
+        let columns = named(header)
+            .map(|(name, col)| {
+                let listed = |list: &[ColumnName]| list.iter().any(|n| n.matches(name.as_str()));
+                let rule = if listed(blocked) {
+                    Rule::Blocked(BlockReason::Configured)
+                } else if listed(unblocked) {
+                    Rule::Allowed
+                } else if is_contact_header(name.as_str()) {
+                    Rule::Blocked(BlockReason::ContactHeader)
+                } else {
+                    Rule::Sniff
+                };
+                (name, col, rule)
+            })
+            .collect();
+        Unsniffed { columns }
     }
 
     pub fn for_human(header: &[Cell]) -> Self {
-        Self::build(header, |_, _| None)
-    }
-
-    fn build(header: &[Cell], block: impl Fn(&ColumnName, Col) -> Option<BlockReason>) -> Self {
-        let columns = header
-            .iter()
-            .zip(0..)
-            .filter_map(|(cell, i)| {
-                let name = ColumnName::from_header(cell)?;
-                let col = Col(i);
-                Some(GatedColumn {
-                    blocked: block(&name, col),
-                    name,
-                    col,
-                })
+        let columns = named(header)
+            .map(|(name, col)| GatedColumn {
+                name,
+                col,
+                blocked: None,
             })
             .collect();
         ColumnGate { columns }
@@ -139,6 +172,14 @@ impl ColumnGate {
     pub fn columns(&self) -> &[GatedColumn] {
         &self.columns
     }
+}
+
+/// Blank headers name nothing, so their columns are left out.
+fn named(header: &[Cell]) -> impl Iterator<Item = (ColumnName, Col)> + '_ {
+    header
+        .iter()
+        .zip(0..)
+        .filter_map(|(cell, i)| Some((ColumnName::from_header(cell)?, Col(i))))
 }
 
 #[derive(Clone, Copy)]
@@ -219,10 +260,9 @@ fn words(header: &str) -> Vec<String> {
     words
 }
 
-fn has_email_values(sample: &[Vec<Cell>], col: Col) -> bool {
-    sample
+fn has_email_values(cells: &[Cell]) -> bool {
+    cells
         .iter()
-        .filter_map(|row| row.get(col.0 as usize))
         .filter(|cell| !cell.is_empty())
         .take(SNIFF_CELLS)
         .any(|cell| matches!(cell, Cell::Text(t) if is_email(t)))
@@ -248,7 +288,7 @@ fn is_email(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::Grant;
-    use crate::engine::model::{Alias, SpreadsheetId};
+    use crate::engine::model::{Alias, SpreadsheetId, columns};
 
     fn sheet(blocked: &[&str], unblocked: &[&str]) -> SheetEntry {
         SheetEntry {
@@ -264,8 +304,9 @@ mod tests {
         names.iter().map(|&n| Cell::from(n)).collect()
     }
 
+    /// `sample` is data rows, as they sit below the header.
     fn agent_gate(names: &[&str], sample: &[Vec<Cell>], rules: &SheetEntry) -> ColumnGate {
-        ColumnGate::for_agent(&header(names), sample, Some(rules))
+        ColumnGate::for_agent(&header(names), Some(rules)).sniff(&columns(Col(0), sample))
     }
 
     fn blocked(name: &str) -> Option<BlockReason> {

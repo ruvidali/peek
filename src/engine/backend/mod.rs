@@ -58,6 +58,15 @@ impl Sheets {
         })
     }
 
+    #[cfg(test)]
+    pub fn google_at(base: &str, tokens: TokenSource) -> Self {
+        let ceiling = tokens.ceiling();
+        Sheets {
+            inner: Inner::Google(Box::new(google::Google::at(base, tokens))),
+            ceiling,
+        }
+    }
+
     pub fn memory(book: Arc<memory::Book>, ceiling: Scope) -> Self {
         Sheets {
             inner: Inner::Memory(book),
@@ -80,13 +89,16 @@ impl Sheets {
     }
 
     /// One `values:batchGet`, so one quota unit however many ranges. Results are in request
-    /// order. Every range must lie inside its tab's grid.
+    /// order. Every range must lie inside its tab's grid. No request when `ranges` is empty.
     pub async fn get(
         &self,
         id: &SpreadsheetId,
         ranges: &[Range],
         render: Render,
     ) -> Result<Vec<Values>, Error> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
         match &self.inner {
             Inner::Google(google) => google.get(id, ranges, render).await,
             Inner::Memory(book) => book.get(id, ranges),
@@ -109,12 +121,17 @@ impl Sheets {
         }
     }
 
-    /// Rows from the top of `range` through the last row any of its cells fills. Only the
-    /// count crosses this seam, so the cells it covers are never decoded into values.
-    pub async fn extent(&self, id: &SpreadsheetId, range: &Range) -> Result<u32, Error> {
+    /// Rows from the top of the ranges through the last row any of their cells fills. The
+    /// ranges share a top row. Only the count crosses this seam, so the cells are never decoded
+    /// into values, but Google still sends them: pass only ranges this principal may read. No
+    /// request when `ranges` is empty.
+    pub async fn extent(&self, id: &SpreadsheetId, ranges: &[Range]) -> Result<u32, Error> {
+        if ranges.is_empty() {
+            return Ok(0);
+        }
         match &self.inner {
-            Inner::Google(google) => google.extent(id, range).await,
-            Inner::Memory(book) => book.extent(id, range),
+            Inner::Google(google) => google.extent(id, ranges).await,
+            Inner::Memory(book) => book.extent(id, ranges),
         }
     }
 

@@ -862,7 +862,8 @@ mod tests {
             blocked_columns: vec![],
             unblocked_columns: vec![],
         };
-        let agent = ColumnGate::for_agent(&header(), &accounts(), Some(&sheet));
+        let sample = crate::engine::model::columns(crate::engine::model::Col(0), &accounts());
+        let agent = ColumnGate::for_agent(&header(), Some(&sheet)).sniff(&sample);
         let blocked = |result: Result<Plan, Error>| {
             matches!(
                 result,

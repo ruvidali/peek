@@ -46,11 +46,12 @@ use change::Check;
 use error::Hint;
 use gate::ColumnGate;
 use model::{
-    Alias, Block, Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Range, Rect, Row, RowCount,
-    SpreadsheetId, SpreadsheetRef, TabId, TabTitle, WriteMode,
+    Alias, Block, Cell, CellRef, Col, ColumnKind, ColumnName, Columns, GridSize, Range, Rect, Row,
+    RowCount, SpreadsheetId, SpreadsheetRef, TabId, TabTitle, WriteMode,
 };
 use principal::PrincipalKind;
 use query::{Plan, TabSnapshot};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Data rows `describe` reads per tab. Past this, a tab's count is `AtLeast`.
@@ -130,23 +131,11 @@ enum Access {
     Human(Option<SheetEntry>),
 }
 
-impl Access {
-    /// The gate this principal's queries pass through.
-    fn gate(&self, header: &[Cell], sample: &[Vec<Cell>]) -> ColumnGate {
-        match self {
-            Access::Agent(_) => self.agent_view(header, sample),
-            Access::Human(_) => ColumnGate::for_human(header),
-        }
-    }
-
-    /// The columns as an agent would see them, whoever is asking.
-    fn agent_view(&self, header: &[Cell], sample: &[Vec<Cell>]) -> ColumnGate {
-        let entry = match self {
-            Access::Agent(entry) => Some(entry),
-            Access::Human(entry) => entry.as_ref(),
-        };
-        ColumnGate::for_agent(header, sample, entry)
-    }
+/// One tab's first `SCAN_ROWS` data rows, as far as this principal may read them, and the gate
+/// agents see the tab through.
+struct Scan {
+    gate: ColumnGate,
+    columns: Columns,
 }
 
 impl<P: Principal> Peek<P> {
@@ -170,6 +159,18 @@ impl<P: Principal> Peek<P> {
         }
     }
 
+    /// Against a mock Google at `base`, with a seeded token.
+    #[cfg(test)]
+    fn with_google_at(home: Home, base: &str, principal: P) -> Self {
+        let tokens = TokenSource::seeded(crate::auth::tests::test_key(), P::CEILING, "test-token");
+        Peek {
+            home,
+            sheets: Sheets::google_at(base, tokens),
+            snapshots: SnapshotCache::default(),
+            _principal: principal,
+        }
+    }
+
     pub fn service_account(&self) -> &ServiceAccountEmail {
         self.sheets.service_account()
     }
@@ -187,38 +188,30 @@ impl<P: Principal> Peek<P> {
             .collect())
     }
 
-    /// Every tab's grid, data row count, and typed headers. Three requests however many tabs
-    /// there are: the metadata, then together one batch read of each tab's first `SCAN_ROWS`
-    /// data rows and one read of the number formats under each header.
+    /// Every tab's grid, data row count, and typed headers, with the number formats under each
+    /// header read alongside. Each step is one request however many tabs there are.
     pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
         let (id, access) = self.resolve(sheet)?;
         let meta = self.sheets.meta(&id).await?;
-        let windows: Vec<Option<Range>> = meta
+        let formats: Vec<Vec<Range>> = meta
             .tabs
             .iter()
-            .map(|t| top_rows(t, SCAN_ROWS + 1))
+            .map(|t| runs(t, every(t), 1..1 + FORMAT_ROWS))
             .collect();
-        let formats: Vec<Option<Range>> = meta.tabs.iter().map(first_data_rows).collect();
-        let ranges: Vec<Range> = windows.iter().flatten().cloned().collect();
-        let format_ranges: Vec<Range> = formats.iter().flatten().cloned().collect();
-        let (values, dates) = tokio::try_join!(
-            self.sheets.get(&id, &ranges, Render::Values),
+        let format_ranges = formats.concat();
+        let (scans, dates) = tokio::try_join!(
+            self.scan(&id, &meta.tabs, &access),
             self.sheets.date_columns(&id, &format_ranges),
         )?;
-        let (mut values, mut dates) = (values.into_iter(), dates.into_iter());
+        let mut dates = dates.into_iter();
         let tabs = meta
             .tabs
             .into_iter()
-            .zip(windows)
-            .zip(formats)
-            .map(|((tab, window), format)| {
-                let rows = window
-                    .as_ref()
-                    .and_then(|_| values.next())
-                    .unwrap_or_default();
-                let dates = format.and_then(|_| dates.next()).unwrap_or_default();
-                let height = window.map_or(0, |w| w.rect.height());
-                summarize(tab, &rows, height, &dates, &access)
+            .zip(scans)
+            .zip(&formats)
+            .map(|((tab, scan), format)| {
+                let dates: Vec<Col> = dates.by_ref().take(format.len()).flatten().collect();
+                summarize(tab, scan, &dates, &access)
             })
             .collect::<Vec<_>>();
         if P::KIND == PrincipalKind::Agent {
@@ -240,29 +233,78 @@ impl<P: Principal> Peek<P> {
         })
     }
 
+    /// A human's tabs are read whole in one request. An agent's take three, so no request ever
+    /// names a blocked column below its header: `agent_gates`, then the allowed columns.
+    async fn scan(
+        &self,
+        id: &SpreadsheetId,
+        tabs: &[TabMeta],
+        access: &Access,
+    ) -> Result<Vec<Scan>, Error> {
+        match access {
+            Access::Human(entry) => {
+                let windows: Vec<Vec<Range>> = tabs
+                    .iter()
+                    .map(|t| runs(t, every(t), 0..1 + SCAN_ROWS))
+                    .collect();
+                let reads = self.get_grouped(id, &windows).await?;
+                Ok(reads
+                    .into_iter()
+                    .map(|read| {
+                        let rows = read.into_iter().next().unwrap_or_default();
+                        let (header, data) = match rows.split_first() {
+                            Some((header, data)) => (header.as_slice(), data),
+                            None => (&[][..], &[][..]),
+                        };
+                        let columns = model::columns(Col(0), data);
+                        let gate = ColumnGate::for_agent(header, entry.as_ref()).sniff(&columns);
+                        Scan { gate, columns }
+                    })
+                    .collect())
+            }
+            Access::Agent(entry) => {
+                let gates = self.agent_gates(id, tabs, entry).await?;
+                let allowed: Vec<Vec<Range>> = tabs
+                    .iter()
+                    .zip(&gates)
+                    .map(|(t, gate)| runs(t, gate.allowed().map(|c| c.col()), 1..1 + SCAN_ROWS))
+                    .collect();
+                let columns = self.read_columns(id, &allowed).await?;
+                Ok(gates
+                    .into_iter()
+                    .zip(columns)
+                    .map(|(gate, columns)| Scan { gate, columns })
+                    .collect())
+            }
+        }
+    }
+
     /// Rows or counts from one tab. Columns pass through the contact-column gate, and only the
-    /// columns the query touches are loaded. For agents, blocked column values are read in
-    /// exactly one request: the header plus a sniff sample of the first 200 data rows. Every
-    /// query ranges over the tab's full data extent, so grouped and bare counts agree. The
-    /// loaded snapshot is reused for 30 seconds by any query touching the same columns.
+    /// columns the query touches are loaded. An agent's gate is read so that no request names a
+    /// blocked column below its header, past the sniff. Every query ranges over the tab's data
+    /// extent, the last row any column this principal may read fills, so grouped and bare
+    /// counts agree. The loaded snapshot is reused for 30 seconds by any query touching the
+    /// same columns.
     pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
         let (id, access) = self.resolve(sheet)?;
         let tab = find_tab(self.sheets.meta(&id).await?.tabs, &query.tab)?;
-        let head = match top_rows(&tab, gate::SNIFF_CELLS as u32 + 1) {
-            Some(window) => self
-                .sheets
-                .get(&id, &[window], Render::Values)
-                .await?
-                .pop()
-                .unwrap_or_default(),
-            None => Values::new(),
+        let tabs = std::slice::from_ref(&tab);
+        let (gate, readable): (ColumnGate, Vec<Col>) = match &access {
+            Access::Agent(entry) => {
+                let gate = self.agent_gates(&id, tabs, entry).await?.remove(0);
+                let allowed = gate.allowed().map(|c| c.col()).collect();
+                (gate, allowed)
+            }
+            Access::Human(_) => {
+                let header = self.headers(&id, tabs).await?.remove(0);
+                (ColumnGate::for_human(&header), every(&tab).collect())
+            }
         };
-        let (header, sample) = split_header(&head);
-        let plan = Plan::resolve(query.filters, query.shape, &access.gate(header, sample))?;
+        let plan = Plan::resolve(query.filters, query.shape, &gate)?;
         let snapshot = match self.snapshots.get(&id, tab.id, plan.columns()) {
             Some(snapshot) => snapshot,
             None => {
-                let snapshot = Arc::new(self.load(&id, &tab, &plan, sample.len()).await?);
+                let snapshot = Arc::new(self.load(&id, &tab, &plan, &readable).await?);
                 self.snapshots
                     .put(&id, tab.id, plan.columns(), snapshot.clone());
                 snapshot
@@ -287,61 +329,110 @@ impl<P: Principal> Peek<P> {
         Ok(result)
     }
 
-    /// The plan's columns from row 2 down, over the tab's full data extent. `sampled` data rows
-    /// were already read with the header.
+    /// The plan's columns from row 2 down, and the data extent over the `readable` columns.
+    /// The loaded columns are known to reach as far as they fill, so only the rows below them
+    /// are probed.
     async fn load(
         &self,
         id: &SpreadsheetId,
         tab: &TabMeta,
         plan: &Plan,
-        sampled: usize,
+        readable: &[Col],
     ) -> Result<TabSnapshot, Error> {
-        let ranges: Option<Vec<Range>> = plan
-            .columns()
-            .iter()
-            .map(|c| column_below_header(tab, c.col()))
-            .collect();
-        let loaded = match ranges {
-            Some(ranges) if !ranges.is_empty() => {
-                self.sheets.get(id, &ranges, Render::Values).await?
-            }
-            _ => vec![Values::new(); plan.columns().len()],
-        };
+        let wanted = runs(
+            tab,
+            plan.columns().iter().map(|c| c.col()),
+            1..tab.grid.rows,
+        );
+        let loaded = self.read_columns(id, &[wanted]).await?.remove(0);
         let columns: Vec<_> = plan
             .columns()
             .iter()
-            .cloned()
-            .zip(loaded.into_iter().map(first_cells))
+            .map(|c| (c.clone(), loaded.get(&c.col()).cloned().unwrap_or_default()))
             .collect();
         let seen = columns
             .iter()
-            .map(|(_, cells)| filled_len(cells))
-            .chain([sampled])
+            .map(|(_, cells)| cells.len())
             .max()
             .unwrap_or(0) as u32;
-        let rows = self.data_rows(id, tab, seen).await?;
+        let below = runs(tab, readable.iter().copied(), 1 + seen..tab.grid.rows);
+        let rows = seen + self.sheets.extent(id, &below).await?;
         Ok(TabSnapshot::new(rows, columns))
     }
 
-    /// Data rows below the header, through the last row any column fills, as `describe` counts
-    /// them. The first `seen` are known to be data, so only the rows below them are probed.
-    async fn data_rows(&self, id: &SpreadsheetId, tab: &TabMeta, seen: u32) -> Result<u32, Error> {
-        let below = Rect::new(
-            CellRef {
-                row: Row(1 + seen),
-                col: Col(0),
-            },
-            tab.grid.rows.saturating_sub(1 + seen),
-            tab.grid.cols,
-        );
-        let Some(rect) = below else {
-            return Ok(seen);
-        };
-        let range = Range {
-            tab: tab.title.clone(),
-            rect,
-        };
-        Ok(seen + self.sheets.extent(id, &range).await?)
+    /// How agents see each tab's columns, read so that no blocked value is requested: row 1,
+    /// then the sniff rows of only the columns no header pattern or config rule blocks.
+    async fn agent_gates(
+        &self,
+        id: &SpreadsheetId,
+        tabs: &[TabMeta],
+        entry: &SheetEntry,
+    ) -> Result<Vec<ColumnGate>, Error> {
+        let unsniffed: Vec<_> = self
+            .headers(id, tabs)
+            .await?
+            .iter()
+            .map(|header| ColumnGate::for_agent(header, Some(entry)))
+            .collect();
+        let sniff: Vec<Vec<Range>> = tabs
+            .iter()
+            .zip(&unsniffed)
+            .map(|(t, u)| runs(t, u.to_sniff(), 1..1 + gate::SNIFF_CELLS as u32))
+            .collect();
+        let samples = self.read_columns(id, &sniff).await?;
+        Ok(unsniffed
+            .into_iter()
+            .zip(samples)
+            .map(|(u, sample)| u.sniff(&sample))
+            .collect())
+    }
+
+    /// Row 1 of each tab, in one request.
+    async fn headers(&self, id: &SpreadsheetId, tabs: &[TabMeta]) -> Result<Vec<Vec<Cell>>, Error> {
+        let rows: Vec<Vec<Range>> = tabs.iter().map(|t| runs(t, every(t), 0..1)).collect();
+        let reads = self.get_grouped(id, &rows).await?;
+        Ok(reads
+            .into_iter()
+            .map(|read| read.into_iter().flatten().next().unwrap_or_default())
+            .collect())
+    }
+
+    /// One request for every group's ranges, each group's columns merged. The ranges of a group
+    /// share their rows.
+    async fn read_columns(
+        &self,
+        id: &SpreadsheetId,
+        groups: &[Vec<Range>],
+    ) -> Result<Vec<Columns>, Error> {
+        let reads = self.get_grouped(id, groups).await?;
+        Ok(groups
+            .iter()
+            .zip(reads)
+            .map(|(group, reads)| {
+                group
+                    .iter()
+                    .zip(reads)
+                    .flat_map(|(range, rows)| model::columns(range.rect.top_left().col, &rows))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// One request for every group's ranges, split back into the groups.
+    async fn get_grouped(
+        &self,
+        id: &SpreadsheetId,
+        groups: &[Vec<Range>],
+    ) -> Result<Vec<Vec<Values>>, Error> {
+        let mut reads = self
+            .sheets
+            .get(id, &groups.concat(), Render::Values)
+            .await?
+            .into_iter();
+        Ok(groups
+            .iter()
+            .map(|group| reads.by_ref().take(group.len()).collect())
+            .collect())
     }
 
     fn resolve(&self, sheet: &SpreadsheetRef) -> Result<(SpreadsheetId, Access), Error> {
@@ -389,10 +480,8 @@ impl Peek<Human> {
             // instead of appending them twice. Past the grid it is refused rather than grown
             // with `appendDimension`, which a retry would repeat.
             Edit::Append { rows, .. } => {
-                let filled = match top_rows(&tab, tab.grid.rows) {
-                    Some(all) => self.sheets.extent(&id, &all).await?,
-                    None => 0,
-                };
+                let all = runs(&tab, every(&tab), 0..tab.grid.rows);
+                let filled = self.sheets.extent(&id, &all).await?;
                 let at = CellRef {
                     row: Row(filled),
                     col: Col(0),
@@ -496,86 +585,48 @@ fn find_tab(tabs: Vec<TabMeta>, title: &TabTitle) -> Result<TabMeta, Error> {
         })
 }
 
-/// The first `n` rows across the full width, clipped to the grid. `None` for an empty grid.
-fn top_rows(tab: &TabMeta, n: u32) -> Option<Range> {
-    let rect = Rect::new(
-        CellRef {
-            row: Row(0),
-            col: Col(0),
-        },
-        n.min(tab.grid.rows),
-        tab.grid.cols,
-    )?;
-    Some(Range {
-        tab: tab.title.clone(),
-        rect,
-    })
+fn every(tab: &TabMeta) -> impl Iterator<Item = Col> + use<> {
+    (0..tab.grid.cols).map(Col)
 }
 
-/// The first `FORMAT_ROWS` rows below the header across the full width. `None` when the grid
-/// has no data rows.
-fn first_data_rows(tab: &TabMeta) -> Option<Range> {
-    let rect = Rect::new(
-        CellRef {
-            row: Row(1),
-            col: Col(0),
-        },
-        FORMAT_ROWS.min(tab.grid.rows.saturating_sub(1)),
-        tab.grid.cols,
-    )?;
-    Some(Range {
-        tab: tab.title.clone(),
-        rect,
-    })
-}
-
-/// One column from row 2 to the bottom of the grid.
-fn column_below_header(tab: &TabMeta, col: Col) -> Option<Range> {
-    let rect = Rect::new(
-        CellRef { row: Row(1), col },
-        tab.grid.rows.saturating_sub(1),
-        1,
-    )?;
-    Some(Range {
-        tab: tab.title.clone(),
-        rect,
-    })
-}
-
-/// Row 1, and the data rows below it.
-fn split_header(rows: &[Vec<Cell>]) -> (&[Cell], &[Vec<Cell>]) {
-    rows.split_first()
-        .map_or((&[], &[]), |(header, data)| (header.as_slice(), data))
-}
-
-fn filled_len(cells: &[Cell]) -> usize {
-    cells
-        .iter()
-        .rposition(|c| !c.is_empty())
-        .map_or(0, |i| i + 1)
-}
-
-fn first_cells(column: Values) -> Vec<Cell> {
-    column
+/// `cols` over `rows`, as one range per run of adjacent columns, clipped to the grid. Empty
+/// when nothing is left.
+fn runs(
+    tab: &TabMeta,
+    cols: impl IntoIterator<Item = Col>,
+    rows: std::ops::Range<u32>,
+) -> Vec<Range> {
+    let cols: BTreeSet<u32> = cols.into_iter().map(|c| c.0).collect();
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for c in cols.into_iter().filter(|&c| c < tab.grid.cols) {
+        match spans.last_mut() {
+            Some((first, width)) if *first + *width == c => *width += 1,
+            _ => spans.push((c, 1)),
+        }
+    }
+    let height = rows.end.min(tab.grid.rows).saturating_sub(rows.start);
+    spans
         .into_iter()
-        .map(|row| row.into_iter().next().unwrap_or(Cell::Empty))
+        .filter_map(|(first, width)| {
+            let at = CellRef {
+                row: Row(rows.start),
+                col: Col(first),
+            };
+            Some(Range {
+                tab: tab.title.clone(),
+                rect: Rect::new(at, height, width)?,
+            })
+        })
         .collect()
 }
 
-fn summarize(
-    tab: TabMeta,
-    rows: &[Vec<Cell>],
-    window_rows: u32,
-    dates: &[Col],
-    access: &Access,
-) -> TabSummary {
-    let (header, data) = split_header(rows);
-    let kind = |col: Col| match ColumnKind::of(data.iter().filter_map(|r| r.get(col.0 as usize))) {
+fn summarize(tab: TabMeta, scan: Scan, dates: &[Col], access: &Access) -> TabSummary {
+    let kind = |col: Col| match ColumnKind::of(scan.columns.get(&col).into_iter().flatten()) {
         ColumnKind::Number if dates.contains(&col) => ColumnKind::Date,
         kind => kind,
     };
-    let columns = access
-        .agent_view(header, data)
+    let columns = scan
+        .gate
         .columns()
         .iter()
         .map(|c| ColumnInfo {
@@ -591,9 +642,8 @@ fn summarize(
             },
         })
         .collect();
-    let counted = data.len() as u32;
-    let filled_window = rows.len() as u32 == window_rows && tab.grid.rows > window_rows;
-    let data_rows = if filled_window {
+    let counted = scan.columns.values().map(Vec::len).max().unwrap_or(0) as u32;
+    let data_rows = if counted == SCAN_ROWS && tab.grid.rows > 1 + SCAN_ROWS {
         RowCount::AtLeast(counted)
     } else {
         RowCount::Exact(counted)

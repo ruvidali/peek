@@ -229,8 +229,8 @@ async fn agents_cannot_select_filter_or_group_by_a_blocked_column() {
     }
 }
 
-/// The extent probe spans every column but returns only a row count, so no blocked value is
-/// decoded outside the sniff sample.
+/// Email is blocked by its header and Name by config, so neither is read below row 1. The
+/// extent probe spans only the allowed columns.
 #[tokio::test]
 async fn agent_column_loads_never_request_blocked_columns() {
     let f = Fixture::new();
@@ -253,9 +253,10 @@ async fn agent_column_loads_never_request_blocked_columns() {
         f.book.calls(),
         [
             "meta",
-            "get 'Accounts'!A1:Z201",
-            "get 'Accounts'!A2:A1000, 'Accounts'!B2:B1000, 'Accounts'!C2:C1000, 'Accounts'!F2:F1000",
-            "extent 'Accounts'!A8:Z1000",
+            "get 'Accounts'!A1:Z1",
+            "get 'Accounts'!A2:C201, 'Accounts'!F2:F201",
+            "get 'Accounts'!A2:C1000, 'Accounts'!F2:F1000",
+            "extent 'Accounts'!A8:C1000, 'Accounts'!F8:F1000",
         ]
     );
 }
@@ -322,16 +323,28 @@ async fn revoking_a_grant_reaches_a_running_agent_on_its_next_call() {
 }
 
 #[tokio::test]
-async fn describe_reports_counts_kinds_and_blocks_in_three_requests() {
+async fn describe_reports_counts_kinds_and_blocks_in_five_requests() {
     let f = Fixture::new();
     let book = f.agent().describe(&sheet("accounts")).await.unwrap();
     assert_eq!(
         f.book.calls(),
         [
             "meta",
-            "get 'Accounts'!A1:Z1000, 'Schedule'!A1:Z1000",
+            "get 'Accounts'!A1:Z1, 'Schedule'!A1:Z1",
+            "get 'Accounts'!A2:C201, 'Accounts'!F2:F201, 'Schedule'!A2:A201",
+            "get 'Accounts'!A2:C1000, 'Accounts'!F2:F1000, 'Schedule'!A2:A1000",
             "formats 'Accounts'!A2:Z6, 'Schedule'!A2:Z6"
         ]
+    );
+    f.human().describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(
+        f.book.calls()[5..],
+        [
+            "meta",
+            "get 'Accounts'!A1:Z1000, 'Schedule'!A1:Z1000",
+            "formats 'Accounts'!A2:Z6, 'Schedule'!A2:Z6"
+        ],
+        "a human's describe reads each tab whole"
     );
     let accounts = &book.tabs[0];
     assert_eq!(
@@ -799,8 +812,9 @@ async fn an_edit_past_the_grid_is_refused_before_any_write() {
     assert_eq!(puts(&book), 0);
 }
 
-/// Status ends a row before Type, and the last row holds only an email, which agents cannot
-/// read. Every count still ranges over all three data rows, as describe counts them.
+/// Status ends a row before Type, and the last row holds only an email. Every count ranges
+/// over the rows describe counts: all three for a human, and for an agent the two that hold
+/// something it may read, since finding the third would mean requesting the email column.
 #[tokio::test]
 async fn every_count_ranges_over_the_tabs_full_data_extent() {
     let t = |s: &str| Cell::from(s);
@@ -815,11 +829,15 @@ async fn every_count_ranges_over_the_tabs_full_data_extent() {
     let home = || Home::at(f.dir.path());
     let agent = Peek::with_memory(home(), book.clone(), Agent);
     let human = Peek::with_memory(home(), book, Human::for_test());
-    let described = agent.describe(&sheet("accounts")).await.unwrap();
-    assert_eq!(described.tabs[0].data_rows, RowCount::Exact(3));
+    let agent_rows = agent.describe(&sheet("accounts")).await.unwrap().tabs[0].data_rows;
+    let human_rows = human.describe(&sheet("accounts")).await.unwrap().tabs[0].data_rows;
+    assert_eq!(
+        (agent_rows, human_rows),
+        (RowCount::Exact(2), RowCount::Exact(3))
+    );
 
     let status_empty = || Filter::parse(ColumnName::new("Status"), OpName::Empty, None).unwrap();
-    for (filters, expected) in [(vec![], 3), (vec![status_empty()], 2)] {
+    for (filters, agent_expects, human_expects) in [(vec![], 2, 3), (vec![status_empty()], 1, 2)] {
         for group_by in [&[][..], &["Status"], &["Type"], &["Type", "Status"]] {
             let q = || {
                 on_accounts(
@@ -830,9 +848,9 @@ async fn every_count_ranges_over_the_tabs_full_data_extent() {
                 )
             };
             let label = format!("{} filters, group_by {group_by:?}", filters.len());
-            for result in [
-                agent.query(&sheet("accounts"), q()).await,
-                human.query(&sheet("accounts"), q()).await,
+            for (result, expected) in [
+                (agent.query(&sheet("accounts"), q()).await, agent_expects),
+                (human.query(&sheet("accounts"), q()).await, human_expects),
             ] {
                 let Ok(QueryResult::Count(counts)) = result else {
                     panic!("{label}: {result:?}")
@@ -918,4 +936,193 @@ async fn live_describe_and_count_agree_on_a_real_sheet() {
             }
         }
     }
+}
+
+/// Type and Balance are open. Email is blocked by its header, Name by config, and Ref by the
+/// email addresses the sniff finds in it.
+fn ledger() -> Vec<Vec<Cell>> {
+    let t = |s: &str| Cell::from(s);
+    let mut rows = vec![vec![
+        t("Type"),
+        t("Email"),
+        t("Name"),
+        t("Ref"),
+        t("Balance"),
+    ]];
+    rows.extend((0..6).map(|i| {
+        vec![
+            t(["Litigation", "Retail"][i % 2]),
+            t(&format!("p{i}@example.com")),
+            t(&format!("Person {i}")),
+            t(&format!("r{i}@example.com")),
+            Cell::Number(i as f64),
+        ]
+    }));
+    rows
+}
+
+/// Every agent call `describe` and `query` make, uncached: rows, a grouped count, a bare count.
+async fn agent_calls(agent: &Peek<Agent>) {
+    let on_ledger = |shape: Shape| Query {
+        tab: TabTitle::new("Ledger"),
+        filters: vec![],
+        shape,
+    };
+    agent.describe(&sheet("accounts")).await.unwrap();
+    let shapes = [
+        select(&[], Limit::default(), None),
+        Shape::Count {
+            group_by: vec![ColumnName::new("Type")],
+        },
+        Shape::Count { group_by: vec![] },
+    ];
+    for shape in shapes {
+        agent
+            .query(&sheet("accounts"), on_ledger(shape))
+            .await
+            .unwrap();
+    }
+}
+
+/// The contract for agent fetches: a blocked column's values are requested only in its header
+/// cell, except that a column no header or config rule blocks has its first 200 data rows
+/// requested for the email sniff.
+fn assert_agent_reads(reads: &[Range]) {
+    let (email, name, reference, balance) = (Col(1), Col(2), Col(3), Col(4));
+    let covers =
+        |r: &Range, col: Col| (r.rect.top_left().col..=r.rect.bottom_right().col).contains(&col);
+    let last_row = |r: &Range| r.rect.bottom_right().row.0;
+    for read in reads {
+        for blocked in [email, name] {
+            assert!(
+                !covers(read, blocked) || last_row(read) == 0,
+                "{read} reads {} below its header",
+                blocked.letters()
+            );
+        }
+        assert!(
+            !covers(read, reference) || last_row(read) <= 200,
+            "{read} reads Ref past the sniff rows"
+        );
+    }
+    let below_header = |col: Col| {
+        reads
+            .iter()
+            .any(|r| covers(r, col) && r.rect.top_left().row.0 >= 1)
+    };
+    assert!(below_header(reference), "Ref was sniffed: {reads:?}");
+    assert!(
+        reads
+            .iter()
+            .any(|r| covers(r, balance) && last_row(r) > 200),
+        "Balance was read past the sniff: {reads:?}"
+    );
+}
+
+#[tokio::test]
+async fn agents_never_request_blocked_values_from_the_memory_book() {
+    let f = Fixture::new();
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Ledger", ledger()));
+    let agent = Peek::with_memory(Home::at(f.dir.path()), book.clone(), Agent);
+    agent_calls(&agent).await;
+    assert_agent_reads(&book.value_reads());
+}
+
+/// Google's Sheets API over a memory book, as far as peek calls it.
+struct FakeGoogle(Arc<Book>);
+
+impl FakeGoogle {
+    fn cells(values: Vec<Vec<Cell>>) -> serde_json::Value {
+        let cell = |c: Cell| match c {
+            Cell::Empty => serde_json::json!(""),
+            Cell::Bool(b) => serde_json::json!(b),
+            Cell::Number(n) => serde_json::json!(n),
+            Cell::Text(t) => serde_json::json!(t),
+        };
+        let rows: Vec<Vec<_>> = values
+            .into_iter()
+            .map(|row| row.into_iter().map(cell).collect())
+            .collect();
+        serde_json::json!(rows)
+    }
+}
+
+impl wiremock::Respond for FakeGoogle {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let ok = |body| wiremock::ResponseTemplate::new(200).set_body_json(body);
+        let ranges: Vec<Range> = request
+            .url
+            .query_pairs()
+            .filter(|(k, _)| k == "ranges")
+            .map(|(_, v)| Range::parse(&v).unwrap())
+            .collect();
+        let path = request.url.path();
+        if path.ends_with("/values:batchGet") {
+            let got = self.0.get(&id(ID), &ranges).unwrap();
+            let value_ranges: Vec<_> = ranges
+                .iter()
+                .zip(got)
+                .map(|(r, v)| serde_json::json!({"range": r.to_string(), "values": Self::cells(v)}))
+                .collect();
+            return ok(serde_json::json!({ "valueRanges": value_ranges }));
+        }
+        if let Some((_, a1)) = path.split_once("/values/") {
+            let got = self.0.get(&id(ID), &[Range::parse(a1).unwrap()]).unwrap();
+            return ok(serde_json::json!({ "values": Self::cells(got.concat()) }));
+        }
+        if !ranges.is_empty() {
+            return ok(serde_json::json!({ "sheets": [] }));
+        }
+        let meta = self.0.meta(&id(ID)).unwrap();
+        let sheets: Vec<_> = meta
+            .tabs
+            .iter()
+            .map(|t| {
+                serde_json::json!({"properties": {
+                    "sheetId": t.id.0, "title": t.title.as_str(), "index": t.index, "sheetType": "GRID",
+                    "gridProperties": {"rowCount": t.grid.rows, "columnCount": t.grid.cols}
+                }})
+            })
+            .collect();
+        ok(serde_json::json!({"properties": {"title": meta.title}, "sheets": sheets}))
+    }
+}
+
+/// Every range in a request that asks for cell values: `values:batchGet` and `values.get`.
+fn value_reads(requests: &[wiremock::Request]) -> Vec<Range> {
+    requests
+        .iter()
+        .flat_map(|r| {
+            let path = r.url.path();
+            let batch: Vec<Range> = if path.ends_with("/values:batchGet") {
+                r.url
+                    .query_pairs()
+                    .filter(|(k, _)| k == "ranges")
+                    .map(|(_, v)| Range::parse(&v).unwrap())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let single = path
+                .split_once("/values/")
+                .map(|(_, a1)| Range::parse(a1).unwrap());
+            batch.into_iter().chain(single)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn agents_never_request_blocked_values_from_google() {
+    let f = Fixture::new();
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Ledger", ledger()));
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(FakeGoogle(book))
+        .mount(&server)
+        .await;
+    let base = format!("{}/v4/spreadsheets", server.uri());
+    let agent = Peek::with_google_at(Home::at(f.dir.path()), &base, Agent);
+    agent_calls(&agent).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_agent_reads(&value_reads(&requests));
 }

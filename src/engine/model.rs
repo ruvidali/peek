@@ -3,6 +3,7 @@
 
 use super::a1;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 const ALIAS_MAX_LEN: usize = 32;
@@ -287,6 +288,25 @@ impl fmt::Display for Range {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&a1::format(self))
     }
+}
+
+/// Some columns of one tab over the same rows, keyed by column, each cut after its last filled
+/// cell. A column absent from the map holds nothing in those rows.
+pub type Columns = BTreeMap<Col, Vec<Cell>>;
+
+/// `rows` as Google returns a read whose leftmost column is `left`, turned column-major.
+pub fn columns(left: Col, rows: &[Vec<Cell>]) -> Columns {
+    let mut columns = Columns::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (cell, c) in row.iter().zip(left.0..) {
+            if !cell.is_empty() {
+                let cells = columns.entry(Col(c)).or_default();
+                cells.resize(r, Cell::Empty);
+                cells.push(cell.clone());
+            }
+        }
+    }
+    columns
 }
 
 /// One cell's content. The same type for reads and writes, so before and after compare directly.
