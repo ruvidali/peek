@@ -78,7 +78,7 @@ impl Fixture {
         let peek = Peek::with_memory(Home::at(dir.path()), book.clone(), Agent);
         let (server_end, client_end) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move {
-            let session = Server::new(peek).serve(server_end).await.unwrap();
+            let session = Server::new(Ok(peek)).serve(server_end).await.unwrap();
             session.waiting().await.unwrap();
         });
         let client = ().serve(client_end).await.unwrap();

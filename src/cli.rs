@@ -116,7 +116,13 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Sheet(SheetCommand::Unblock { alias, column }) => {
             set_column(&home, &alias, &column, Rule::Unblock).await?;
         }
-        Command::Mcp => mcp::serve(connect(&home, Agent)?).await?,
+        Command::Mcp => {
+            let peek = connect(&home, Agent).map_err(|e| {
+                eprintln!("peek: {e}. Serving tools that report it");
+                e.to_string()
+            });
+            mcp::serve(peek).await?;
+        }
     }
     Ok(())
 }

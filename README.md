@@ -35,4 +35,4 @@ peek is one binary for Google Sheets. Agents read sheets through its MCP server,
    }
    ```
 
-   The client starts `peek mcp` itself. peek reads the registry on every tool call, so a running server picks up `sheet add`, `sheet block`, and `sheet unblock` without a restart.
+   The client starts `peek mcp` itself. peek reads the registry on every tool call, so a running server picks up `sheet add`, `sheet block`, and `sheet unblock` without a restart. If the key is missing or unreadable, `peek mcp` still starts, and every tool call returns the setup step to run. Some clients show only "failed to start" for a server that exits.
