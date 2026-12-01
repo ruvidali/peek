@@ -8,7 +8,8 @@ use crate::config::{Config, ConfigError, Grant, Home, SheetEntry};
 use crate::engine::model::{
     Alias, ColumnName, ParseError, RowCount, SpreadsheetId, SpreadsheetRef,
 };
-use crate::engine::{BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
+use crate::engine::{Agent, BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
+use crate::mcp::{self, ServeError};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -33,6 +34,8 @@ enum Command {
     /// Register spreadsheets for agents and choose which columns they may read
     #[command(subcommand)]
     Sheet(SheetCommand),
+    /// Serve agents read-only tools over MCP on stdin and stdout. An MCP client starts this
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +115,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Sheet(SheetCommand::Unblock { alias, column }) => {
             set_column(&home, &alias, &column, Rule::Unblock).await?;
         }
+        Command::Mcp => mcp::serve(connect(&home, Agent)?).await?,
     }
     Ok(())
 }
@@ -473,6 +477,8 @@ pub enum CliError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Audit(#[from] AuditError),
+    #[error(transparent)]
+    Mcp(#[from] ServeError),
 }
 
 #[cfg(test)]
@@ -586,6 +592,7 @@ mod tests {
             &["peek", "sheet", "list"],
             &["peek", "sheet", "block", "budget", "Email"],
             &["peek", "sheet", "unblock", "budget", "Contact Status"],
+            &["peek", "mcp"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }

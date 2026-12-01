@@ -25,16 +25,13 @@ pub use change::CellDiff;
 pub use change::{Edit, Proposal};
 pub use error::Error;
 pub use gate::BlockReason;
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "the TUI and MCP surfaces import these next")
-)]
 pub use principal::{Agent, Human, Principal};
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "the TUI and MCP surfaces import these next")
-)]
-pub use query::{Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, Scalar, Shape};
+pub use query::{
+    Counts, Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, RowsPage, Scalar, Shape,
+};
+
+#[cfg(test)]
+pub(crate) use backend::memory::Book;
 
 use crate::audit::{self, Event, Who};
 use crate::auth::ServiceAccountEmail;
@@ -150,7 +147,11 @@ impl<P: Principal> Peek<P> {
     }
 
     #[cfg(test)]
-    fn with_memory(home: Home, book: std::sync::Arc<backend::memory::Book>, principal: P) -> Self {
+    pub(crate) fn with_memory(
+        home: Home,
+        book: std::sync::Arc<backend::memory::Book>,
+        principal: P,
+    ) -> Self {
         Peek {
             home,
             sheets: Sheets::memory(book, P::CEILING),

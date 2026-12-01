@@ -2,7 +2,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the query and edit paths wait for the TUI and MCP surfaces, which land next"
+        reason = "the edit path waits for the TUI, which lands next"
     )
 )]
 
@@ -11,6 +11,7 @@ mod auth;
 mod cli;
 mod config;
 mod engine;
+mod mcp;
 mod net;
 
 use std::process::ExitCode;
