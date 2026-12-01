@@ -426,6 +426,8 @@ pub enum ParseError {
     EmptyBlock,
     #[error("block is larger than a sheet can hold")]
     BlockTooLarge,
+    #[error("malformed cursor; pass next_cursor back unchanged, or re-run without one")]
+    Cursor,
 }
 
 #[cfg(test)]

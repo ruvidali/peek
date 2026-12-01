@@ -1,5 +1,6 @@
 use super::gate::BlockReason;
 use super::model::ColumnName;
+use super::query::OpName;
 
 /// Every variant renders to one line that names the fix, because the reader is often an agent
 /// that can only act on what the message says.
@@ -12,6 +13,21 @@ pub enum Error {
         column: ColumnName,
         reason: BlockReason,
     },
+    #[error("filter on \"{column}\": op \"{}\" needs {expected}, got {got}", op.as_str())]
+    FilterType {
+        column: ColumnName,
+        op: OpName,
+        expected: &'static str,
+        got: String,
+    },
+    #[error(
+        "cursor expired: the tab or the query changed since this page was read. Re-run without cursor"
+    )]
+    CursorExpired,
+    #[error(
+        "too many groups: {groups} > {limit}. Group by fewer or coarser columns, or add a filter"
+    )]
+    TooManyGroups { groups: usize, limit: usize },
 }
 
 /// The candidate closest to what was typed, plus every candidate.
