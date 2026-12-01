@@ -207,6 +207,15 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// The same query's page from `offset`. Bound to the same snapshot, so a tab that changed
+    /// since this cursor was issued still fails as expired.
+    pub fn at(&self, offset: u32) -> Cursor {
+        Cursor {
+            fingerprint: self.fingerprint,
+            offset,
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self, ParseError> {
         let (hex, offset) = s.split_once('.').ok_or(ParseError::Cursor)?;
         let fingerprint = digest::unhex(hex).ok_or(ParseError::Cursor)?;

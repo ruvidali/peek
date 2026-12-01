@@ -515,6 +515,28 @@ async fn a_cursor_expires_when_the_tab_changes_between_pages() {
     ));
 }
 
+/// The TUI jumps straight to any page: a cursor moved to another offset reads from there, and
+/// still expires with the snapshot it came from.
+#[tokio::test(start_paused = true)]
+async fn a_cursor_moved_to_another_offset_reads_from_there() {
+    let f = Fixture::new();
+    let human = f.human();
+    let q = |cursor| on_accounts(vec![], select(&["Type"], Limit::new(2), cursor));
+    let anchor = page(human.query(&sheet("accounts"), q(None)).await)
+        .next
+        .unwrap();
+    let last = page(human.query(&sheet("accounts"), q(Some(anchor.at(4)))).await);
+    let shown: Vec<_> = last.rows.iter().map(|r| r.row.number()).collect();
+    assert_eq!((shown, last.next), (vec![6, 7], None));
+    f.book
+        .set(&id(ID), "Accounts", at("A2"), Cell::from("Retail"));
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    assert!(matches!(
+        human.query(&sheet("accounts"), q(Some(anchor.at(2)))).await,
+        Err(Error::CursorExpired)
+    ));
+}
+
 fn column_loads(book: &Book) -> usize {
     book.calls()
         .iter()
