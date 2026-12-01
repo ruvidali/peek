@@ -1,6 +1,6 @@
-//! An in-memory spreadsheet with Google's observable semantics: reads trim trailing empty
-//! cells and rows, ranges past the grid are errors, and an unknown id is not shared. Every
-//! request is recorded so tests can assert what peek asked for.
+//! An in-memory spreadsheet with Google's observable semantics, for tests and `peek open demo`.
+//! Reads trim trailing empty cells and rows, ranges past the grid are errors, and an unknown id
+//! is not shared. Every request is recorded so tests can assert what peek asked for.
 
 use super::{Meta, TabMeta, Values};
 use crate::auth::ServiceAccountEmail;

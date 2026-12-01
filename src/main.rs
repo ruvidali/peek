@@ -2,6 +2,8 @@ mod audit;
 mod auth;
 mod cli;
 mod config;
+#[cfg(feature = "demo")]
+mod demo;
 mod engine;
 mod mcp;
 mod net;

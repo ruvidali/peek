@@ -26,7 +26,7 @@ pub use query::{
     Scalar, Shape,
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "demo"))]
 pub(crate) use backend::memory::Book;
 
 use crate::audit::{self, Event, Who};
@@ -142,7 +142,7 @@ impl<P: Principal> Peek<P> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "demo"))]
     pub(crate) fn with_memory(
         home: Home,
         book: std::sync::Arc<backend::memory::Book>,

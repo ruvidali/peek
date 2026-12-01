@@ -60,6 +60,12 @@ pub async fn run(peek: Peek<Human>, open: Option<&str>) -> io::Result<()> {
 }
 
 fn message(event: Event) -> Option<Msg> {
+    #[cfg(feature = "demo")]
+    if let Event::Key(key) = &event
+        && key.code == ratatui::crossterm::event::KeyCode::F(12)
+    {
+        panic!("demo panic on F12, to show the terminal is restored before this prints");
+    }
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => Some(Msg::Key(key)),
         Event::Paste(text) => Some(Msg::Paste(text)),

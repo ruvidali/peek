@@ -452,6 +452,11 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
 /// The TUI, at an interactive terminal only.
 async fn browse(home: &Home, sheet: Option<&str>) -> Result<(), CliError> {
     let human = at_terminal()?;
+    #[cfg(feature = "demo")]
+    if sheet == Some(crate::demo::ALIAS) {
+        let (peek, _home) = crate::demo::peek(human)?;
+        return tui::run(peek, sheet).await.map_err(CliError::Terminal);
+    }
     let peek = connect(home, human)?;
     tui::run(peek, sheet).await.map_err(CliError::Terminal)
 }
