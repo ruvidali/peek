@@ -184,8 +184,9 @@ impl<P: Principal> Peek<P> {
     }
 
     /// Rows or counts from one tab. Columns pass through the contact-column gate, and only the
-    /// columns the query touches are loaded. For agents, blocked columns appear in exactly one
-    /// request: the header plus a sniff sample of the first 200 data rows.
+    /// columns the query touches are loaded. For agents, blocked column values are read in
+    /// exactly one request: the header plus a sniff sample of the first 200 data rows. Every
+    /// query ranges over the tab's full data extent, so grouped and bare counts agree.
     pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
         let (id, access) = self.resolve(sheet)?;
         let tab = find_tab(self.sheets.meta(&id).await?.tabs, &query.tab)?;
@@ -209,13 +210,41 @@ impl<P: Principal> Peek<P> {
             Some(ranges) if !ranges.is_empty() => self.sheets.get(&id, &ranges).await?,
             _ => vec![Values::new(); plan.columns().len()],
         };
-        let columns = plan
+        let columns: Vec<_> = plan
             .columns()
             .iter()
             .cloned()
             .zip(loaded.into_iter().map(first_cells))
             .collect();
-        query::run(&TabSnapshot::new(columns), &plan)
+        let seen = columns
+            .iter()
+            .map(|(_, cells)| filled_len(cells))
+            .chain([sample.len()])
+            .max()
+            .unwrap_or(0) as u32;
+        let rows = self.data_rows(&id, &tab, seen).await?;
+        query::run(&TabSnapshot::new(rows, columns), &plan)
+    }
+
+    /// Data rows below the header, through the last row any column fills, as `describe` counts
+    /// them. The first `seen` are known to be data, so only the rows below them are probed.
+    async fn data_rows(&self, id: &SpreadsheetId, tab: &TabMeta, seen: u32) -> Result<u32, Error> {
+        let below = Rect::new(
+            CellRef {
+                row: Row(1 + seen),
+                col: Col(0),
+            },
+            tab.grid.rows.saturating_sub(1 + seen),
+            tab.grid.cols,
+        );
+        let Some(rect) = below else {
+            return Ok(seen);
+        };
+        let range = Range {
+            tab: tab.title.clone(),
+            rect,
+        };
+        Ok(seen + self.sheets.extent(id, &range).await?)
     }
 
     fn resolve(&self, sheet: &SpreadsheetRef) -> Result<(SpreadsheetId, Access), Error> {
@@ -386,6 +415,13 @@ fn column_below_header(tab: &TabMeta, col: Col) -> Option<Range> {
 fn split_header(rows: &[Vec<Cell>]) -> (&[Cell], &[Vec<Cell>]) {
     rows.split_first()
         .map_or((&[], &[]), |(header, data)| (header.as_slice(), data))
+}
+
+fn filled_len(cells: &[Cell]) -> usize {
+    cells
+        .iter()
+        .rposition(|c| !c.is_empty())
+        .map_or(0, |i| i + 1)
 }
 
 fn first_cells(column: Values) -> Vec<Cell> {

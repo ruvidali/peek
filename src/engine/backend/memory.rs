@@ -139,6 +139,22 @@ impl Book {
             .collect()
     }
 
+    pub fn extent(&self, id: &SpreadsheetId, range: &Range) -> Result<u32, Error> {
+        self.record(format!("extent {range}"));
+        let mut sheets = self.sheets.lock().expect("book lock");
+        let tab = self.tab_for(&mut sheets, id, range)?;
+        let (from, to) = (range.rect.top_left(), range.rect.bottom_right());
+        let last = tab
+            .cells
+            .keys()
+            .filter(|&&(r, c)| {
+                (from.row.0..=to.row.0).contains(&r) && (from.col.0..=to.col.0).contains(&c)
+            })
+            .map(|&(r, _)| r - from.row.0 + 1)
+            .max();
+        Ok(last.unwrap_or(0))
+    }
+
     pub fn put(&self, id: &SpreadsheetId, range: &Range, block: &Block) -> Result<u32, Error> {
         self.record(format!("put {range}"));
         let mut sheets = self.sheets.lock().expect("book lock");

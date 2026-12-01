@@ -274,15 +274,11 @@ impl Plan {
             Shape::Rows { select, .. } => select,
             Shape::Count { group_by } => group_by,
         };
-        let mut load: Vec<AllowedColumn> = Vec::new();
+        let mut load = Vec::new();
         for c in filters.iter().map(|f| &f.column).chain(shaped) {
             if !load.contains(c) {
                 load.push(c.clone());
             }
-        }
-        // A bare count reads no column but still has to find where the data ends.
-        if load.is_empty() {
-            load = gate.allowed().collect();
         }
         Ok(Plan {
             filters,
@@ -305,28 +301,21 @@ pub struct TabSnapshot {
 }
 
 impl TabSnapshot {
-    /// Each column's cells from row 2 down. The snapshot ends at the last row any of them fills.
-    pub fn new(mut columns: Vec<(AllowedColumn, Vec<Cell>)>) -> Self {
-        for (_, cells) in &mut columns {
-            while cells.last().is_some_and(Cell::is_empty) {
-                cells.pop();
-            }
-        }
-        let rows = columns
-            .iter()
-            .map(|(_, cells)| cells.len())
-            .max()
-            .unwrap_or(0);
+    /// `rows` is the tab's data extent, the last row any column fills, whichever columns are
+    /// loaded. Deriving it from the loaded columns would let `count(group_by: [X])` and a bare
+    /// `count()` range over different rows. Each column holds its cells from row 2 down.
+    pub fn new(rows: u32, mut columns: Vec<(AllowedColumn, Vec<Cell>)>) -> Self {
         let mut digest = Digest::new("peek snapshot");
+        digest.u32(rows);
         for (column, cells) in &mut columns {
-            cells.resize(rows, Cell::Empty);
+            cells.resize(rows as usize, Cell::Empty);
             digest.u32(column.col().0);
             cells.iter().for_each(|c| {
                 digest.cell(c);
             });
         }
         TabSnapshot {
-            rows: rows as u32,
+            rows,
             columns,
             fingerprint: digest.finish(),
         }
@@ -550,7 +539,7 @@ mod tests {
                 (c.clone(), cells)
             })
             .collect();
-        TabSnapshot::new(columns)
+        TabSnapshot::new(rows.len() as u32, columns)
     }
 
     fn filter(column: &str, op: OpName, value: Option<FilterValue>) -> Filter {

@@ -63,6 +63,14 @@ impl Sheets {
         }
     }
 
+    /// Rows from the top of `range` through the last row any of its cells fills. Only the
+    /// count crosses this seam, so the cells it covers are never decoded into values.
+    pub async fn extent(&self, id: &SpreadsheetId, range: &Range) -> Result<u32, Error> {
+        match &self.inner {
+            Inner::Memory(book) => book.extent(id, range),
+        }
+    }
+
     /// `values.update` with `valueInputOption=RAW` on exactly `range`, which has `block`'s
     /// shape. Idempotent, which is why appends are expressed through it.
     pub async fn put(

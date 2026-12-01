@@ -229,6 +229,8 @@ async fn agents_cannot_select_filter_or_group_by_a_blocked_column() {
     }
 }
 
+/// The extent probe spans every column but returns only a row count, so no blocked value is
+/// decoded outside the sniff sample.
 #[tokio::test]
 async fn agent_column_loads_never_request_blocked_columns() {
     let f = Fixture::new();
@@ -253,6 +255,7 @@ async fn agent_column_loads_never_request_blocked_columns() {
             "meta",
             "get 'Accounts'!A1:Z201",
             "get 'Accounts'!A2:A1000, 'Accounts'!B2:B1000, 'Accounts'!C2:C1000, 'Accounts'!F2:F1000",
+            "extent 'Accounts'!A8:Z1000",
         ]
     );
 }
@@ -619,4 +622,52 @@ async fn an_edit_past_the_grid_is_refused_before_any_write() {
          Add rows or columns in Sheets first"
     );
     assert_eq!(puts(&book), 0);
+}
+
+/// Status ends a row before Type, and the last row holds only an email, which agents cannot
+/// read. Every count still ranges over all three data rows, as describe counts them.
+#[tokio::test]
+async fn every_count_ranges_over_the_tabs_full_data_extent() {
+    let t = |s: &str| Cell::from(s);
+    let tab = rows(&[
+        &[t("Type"), t("Status"), t("Email")],
+        &[t("Litigation"), t("Open"), t("a@example.com")],
+        &[t("Retail"), Cell::Empty, t("b@example.com")],
+        &[Cell::Empty, Cell::Empty, t("c@example.com")],
+    ]);
+    let f = Fixture::new();
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tab));
+    let home = || Home::at(f.dir.path());
+    let agent = Peek::with_memory(home(), book.clone(), Agent);
+    let human = Peek::with_memory(home(), book, Human::for_test());
+    let described = agent.describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(described.tabs[0].data_rows, RowCount::Exact(3));
+
+    let status_empty = || Filter::parse(ColumnName::new("Status"), OpName::Empty, None).unwrap();
+    for (filters, expected) in [(vec![], 3), (vec![status_empty()], 2)] {
+        for group_by in [&[][..], &["Status"], &["Type"], &["Type", "Status"]] {
+            let q = || {
+                on_accounts(
+                    filters.clone(),
+                    Shape::Count {
+                        group_by: group_by.iter().copied().map(ColumnName::new).collect(),
+                    },
+                )
+            };
+            let label = format!("{} filters, group_by {group_by:?}", filters.len());
+            for result in [
+                agent.query(&sheet("accounts"), q()).await,
+                human.query(&sheet("accounts"), q()).await,
+            ] {
+                let Ok(QueryResult::Count(counts)) = result else {
+                    panic!("{label}: {result:?}")
+                };
+                assert_eq!(counts.total, expected, "{label}");
+                if !group_by.is_empty() {
+                    let summed: u32 = counts.groups.iter().map(|g| g.count).sum();
+                    assert_eq!(summed, expected, "{label}: groups sum to the total");
+                }
+            }
+        }
+    }
 }
