@@ -1,4 +1,5 @@
 use super::backend::memory::Book;
+use super::change::CellDiff;
 use super::model::{
     Cell, CellRef, Col, ColumnKind, ColumnName, GridSize, Row, RowCount, SpreadsheetId,
     SpreadsheetRef, TabTitle,

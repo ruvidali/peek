@@ -1,9 +1,12 @@
 //! A1 notation, the only place tab titles are quoted. `format` always quotes (`'It''s'!A1:B2`),
 //! which Google accepts for every title, so there is no "needs quoting?" heuristic to get wrong.
 
-use super::model::{CellRef, Col, ParseError, Range, Rect, Row, TabTitle};
+use super::model::{CellRef, Col, Range};
+#[cfg(test)]
+use super::model::{ParseError, Rect, Row, TabTitle};
 
 /// Google's widest column is `ZZZ`.
+#[cfg(test)]
 const MAX_COL_LETTERS: usize = 3;
 
 pub fn format(range: &Range) -> String {
@@ -33,6 +36,9 @@ pub fn col_letters(col: Col) -> String {
     letters.iter().rev().collect()
 }
 
+/// Only tests read A1: no tool or key takes a typed range, the mock Google parses the ranges
+/// peek sends, and `format` is checked by round-tripping through here.
+#[cfg(test)]
 pub fn parse(s: &str) -> Result<Range, ParseError> {
     let err = |reason| ParseError::A1 {
         input: s.to_owned(),
@@ -46,6 +52,7 @@ pub fn parse(s: &str) -> Result<Range, ParseError> {
     })
 }
 
+#[cfg(test)]
 pub fn parse_cell(s: &str) -> Result<CellRef, ParseError> {
     cell_ref(s).map_err(|reason| ParseError::A1 {
         input: s.to_owned(),
@@ -53,6 +60,7 @@ pub fn parse_cell(s: &str) -> Result<CellRef, ParseError> {
     })
 }
 
+#[cfg(test)]
 fn split_tab(s: &str) -> Result<(String, &str), &'static str> {
     let Some(rest) = s.strip_prefix('\'') else {
         let (title, area) = s.split_once('!').ok_or("missing tab, as in 'Tab'!A1")?;
@@ -81,6 +89,7 @@ fn split_tab(s: &str) -> Result<(String, &str), &'static str> {
     Err("unterminated quoted tab title")
 }
 
+#[cfg(test)]
 fn parse_area(s: &str) -> Result<Rect, &'static str> {
     let (from, to) = match s.split_once(':') {
         Some((a, b)) => (cell_ref(a)?, cell_ref(b)?),
@@ -92,6 +101,7 @@ fn parse_area(s: &str) -> Result<Rect, &'static str> {
     Rect::new(from, to.row.0 - from.row.0 + 1, to.col.0 - from.col.0 + 1).ok_or("range too large")
 }
 
+#[cfg(test)]
 fn cell_ref(s: &str) -> Result<CellRef, &'static str> {
     let split = s
         .find(|c: char| !c.is_ascii_alphabetic())

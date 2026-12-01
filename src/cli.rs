@@ -11,6 +11,7 @@ use crate::engine::model::{
 use crate::engine::{Agent, BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
 use crate::mcp::{self, ServeError};
 use crate::text::{SafeText, grouped};
+use crate::tui;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -20,15 +21,21 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "peek",
     version,
-    about = "Browse and carefully edit Google Sheets. Agents read through MCP, never write."
+    about = "Browse and carefully edit Google Sheets. Agents read through MCP, never write.",
+    after_help = "With no command, peek opens a picker of the registered spreadsheets."
 )]
 pub struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Browse a spreadsheet's tabs in the terminal, and edit cells after reviewing each change
+    Open {
+        /// A registered alias, or a spreadsheet URL or id
+        sheet: String,
+    },
     /// Install and check the service-account key
     #[command(subcommand)]
     Auth(AuthCommand),
@@ -96,7 +103,11 @@ impl From<AgentGrant> for Grant {
 
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     let home = Home::resolve()?;
-    match cli.command {
+    let Some(command) = cli.command else {
+        return browse(&home, None).await;
+    };
+    match command {
+        Command::Open { sheet } => browse(&home, Some(&sheet)).await?,
         Command::Auth(AuthCommand::Guide) => emit(GUIDE),
         Command::Auth(AuthCommand::Import {
             file,
@@ -438,6 +449,13 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
     Ok(())
 }
 
+/// The TUI, at an interactive terminal only.
+async fn browse(home: &Home, sheet: Option<&str>) -> Result<(), CliError> {
+    let human = at_terminal()?;
+    let peek = connect(home, human)?;
+    tui::run(peek, sheet).await.map_err(CliError::Terminal)
+}
+
 fn connect<P: Principal>(home: &Home, principal: P) -> Result<Peek<P>, CliError> {
     let key = auth::load(&auth::key_path(home))?;
     Ok(Peek::connect(home.clone(), key, principal)?)
@@ -468,6 +486,8 @@ pub enum CliError {
     Audit(#[from] AuditError),
     #[error(transparent)]
     Mcp(#[from] ServeError),
+    #[error("the terminal failed: {0}")]
+    Terminal(io::Error),
 }
 
 #[cfg(test)]
@@ -560,6 +580,8 @@ mod tests {
             &["peek", "sheet", "block", "budget", "Email"],
             &["peek", "sheet", "unblock", "budget", "Contact Status"],
             &["peek", "mcp"],
+            &["peek", "open", "budget"],
+            &["peek"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }

@@ -215,6 +215,7 @@ impl fmt::Display for CellRef {
     }
 }
 
+#[cfg(test)]
 impl CellRef {
     /// `B2` is `CellRef { row: Row(1), col: Col(1) }`. No tab part.
     pub fn parse(s: &str) -> Result<Self, ParseError> {
@@ -277,6 +278,7 @@ pub struct Range {
     pub rect: Rect,
 }
 
+#[cfg(test)]
 impl Range {
     /// `'My Tab'!A1:C10` or `Sheet1!B2`. The tab part is required.
     pub fn parse(s: &str) -> Result<Self, ParseError> {
@@ -515,6 +517,7 @@ pub enum ParseError {
     SpreadsheetRef(String),
     #[error("invalid alias {0:?}: use 1-32 of a-z 0-9 _ -")]
     Alias(String),
+    #[cfg(test)]
     #[error("bad A1 range {input:?}: {reason}")]
     A1 { input: String, reason: &'static str },
     #[error("rows must all have the same length")]

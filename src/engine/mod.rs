@@ -17,11 +17,6 @@ mod query;
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "the TUI's confirm modal renders these next")
-)]
-pub use change::CellDiff;
 pub use change::{Edit, Proposal};
 pub use error::Error;
 pub use gate::BlockReason;

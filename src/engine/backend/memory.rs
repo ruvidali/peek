@@ -5,8 +5,10 @@
 use super::{Meta, TabMeta, Values};
 use crate::auth::ServiceAccountEmail;
 use crate::engine::error::{Error, Hint};
+#[cfg(test)]
+use crate::engine::model::CellRef;
 use crate::engine::model::{
-    Block, Cell, CellRef, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
+    Block, Cell, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,6 +90,7 @@ impl Book {
         self
     }
 
+    #[cfg(test)]
     /// A browser edit landing between two peek calls.
     pub fn set(&self, id: &SpreadsheetId, tab: &str, at: CellRef, value: Cell) {
         let mut sheets = self.sheets.lock().expect("book lock");
@@ -95,6 +98,7 @@ impl Book {
         tab.write(at.row.0, at.col.0, value);
     }
 
+    #[cfg(test)]
     pub fn cell(&self, id: &SpreadsheetId, tab: &str, at: CellRef) -> Cell {
         let mut sheets = self.sheets.lock().expect("book lock");
         let tab = find(&mut sheets, id, tab).expect("test tab exists");
@@ -104,6 +108,7 @@ impl Book {
             .unwrap_or(Cell::Empty)
     }
 
+    #[cfg(test)]
     pub fn rename(&self, id: &SpreadsheetId, from: &str, to: &str) {
         let mut sheets = self.sheets.lock().expect("book lock");
         find(&mut sheets, id, from)
@@ -112,10 +117,12 @@ impl Book {
             .title = TabTitle::new(to);
     }
 
+    #[cfg(test)]
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().expect("calls lock").clone()
     }
 
+    #[cfg(test)]
     /// Every range whose cells a request asked Google to send, by `get` or `extent`.
     pub fn value_reads(&self) -> Vec<Range> {
         self.reads.lock().expect("reads lock").clone()

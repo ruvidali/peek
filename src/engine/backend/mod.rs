@@ -3,11 +3,13 @@
 //! except the scope ceiling, which it checks before every write.
 
 mod google;
+#[cfg(test)]
 pub mod memory;
 
 use super::error::Error;
 use super::model::{Block, Cell, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode};
 use crate::auth::{Scope, ServiceAccountEmail, TokenSource};
+#[cfg(test)]
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -44,6 +46,7 @@ pub struct Sheets {
 
 enum Inner {
     Google(Box<google::Google>),
+    #[cfg(test)]
     Memory(Arc<memory::Book>),
 }
 
@@ -67,6 +70,7 @@ impl Sheets {
         }
     }
 
+    #[cfg(test)]
     pub fn memory(book: Arc<memory::Book>, ceiling: Scope) -> Self {
         Sheets {
             inner: Inner::Memory(book),
@@ -77,6 +81,7 @@ impl Sheets {
     pub fn service_account(&self) -> &ServiceAccountEmail {
         match &self.inner {
             Inner::Google(google) => google.email(),
+            #[cfg(test)]
             Inner::Memory(book) => book.email(),
         }
     }
@@ -84,6 +89,7 @@ impl Sheets {
     pub async fn meta(&self, id: &SpreadsheetId) -> Result<Meta, Error> {
         match &self.inner {
             Inner::Google(google) => google.meta(id).await,
+            #[cfg(test)]
             Inner::Memory(book) => book.meta(id),
         }
     }
@@ -101,6 +107,7 @@ impl Sheets {
         }
         match &self.inner {
             Inner::Google(google) => google.get(id, ranges, render).await,
+            #[cfg(test)]
             Inner::Memory(book) => book.get(id, ranges),
         }
     }
@@ -117,6 +124,7 @@ impl Sheets {
         }
         match &self.inner {
             Inner::Google(google) => google.date_columns(id, ranges).await,
+            #[cfg(test)]
             Inner::Memory(book) => book.date_columns(id, ranges),
         }
     }
@@ -131,6 +139,7 @@ impl Sheets {
         }
         match &self.inner {
             Inner::Google(google) => google.extent(id, ranges).await,
+            #[cfg(test)]
             Inner::Memory(book) => book.extent(id, ranges),
         }
     }
@@ -149,6 +158,7 @@ impl Sheets {
         }
         match &self.inner {
             Inner::Google(google) => google.put(id, range, block, mode).await,
+            #[cfg(test)]
             Inner::Memory(book) => book.put(id, range, block, mode),
         }
     }

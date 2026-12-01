@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the edit path waits for the TUI, which lands next"
-    )
-)]
-
 mod audit;
 mod auth;
 mod cli;
