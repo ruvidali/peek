@@ -1,6 +1,7 @@
 //! Google Sheets API v4 over HTTPS. The wire types are private to this file: domain types go
 //! in, and `Meta`, `Values`, and counts come out. Every request carries a bearer token no wider
-//! than the operation needs, and 429 and 5xx answers are retried with jittered backoff.
+//! than the operation needs. 5xx answers are retried with jittered backoff, and quota refusals
+//! wait for the quota's minute to reopen.
 
 use super::{Meta, Render, TabMeta, Values};
 use crate::auth::{Scope, ServiceAccountEmail, TokenSource};
@@ -9,12 +10,13 @@ use crate::engine::model::{
     Block, Cell, Col, GridSize, Range, SpreadsheetId, TabId, TabTitle, WriteMode,
 };
 use crate::net::{self, NetError};
-use reqwest::{Method, RequestBuilder, Url};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use secrecy::ExposeSecret;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const API: &str = "https://sheets.googleapis.com/v4/spreadsheets";
 const HOST: &str = "sheets.googleapis.com";
@@ -22,16 +24,43 @@ const META_FIELDS: &str = "properties.title,sheets.properties(sheetId,title,inde
 const FORMAT_FIELDS: &str =
     "sheets(properties.title,data(startColumn,rowData.values.effectiveFormat.numberFormat.type))";
 const DATE_FORMATS: [&str; 3] = ["DATE", "TIME", "DATE_TIME"];
-/// Retries after the first attempt, so at most five requests and about 15 seconds of waiting.
+/// Retries of a 5xx or a failed connection after the first attempt, so at most five requests
+/// and about 15 seconds of waiting.
 const RETRIES: u32 = 4;
+/// Google counts read requests, and separately write requests, per user per minute (60 each
+/// by default), and once it refuses, the refusals end within the minute. A refused request is
+/// not counted, so asking again while refused costs no quota.
+const QUOTA_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct Google {
     http: reqwest::Client,
     tokens: TokenSource,
     base: Url,
     backoff: Duration,
+    /// How often a refused request asks again.
+    quota_poll: Duration,
+    /// How long after its first refusal a call keeps asking before it fails with when to
+    /// retry. Live, Google admitted again 11 to 40 seconds after its first refusal, and this
+    /// still ends inside the 60 seconds many MCP clients allow a tool call.
+    quota_wait: Duration,
     #[cfg(test)]
     sent: std::sync::Mutex<Vec<Sent>>,
+}
+
+/// What one attempt leaves to do.
+enum Next {
+    Done(Result<Vec<u8>, Error>),
+    /// Retry after the next jittered backoff step.
+    Backoff,
+    /// Retry after this long.
+    Wait(Duration),
+}
+
+/// Google's `Retry-After` in seconds, when it sends one.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let seconds = value.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// One HTTP attempt: the operation, when it started, Google's status (none when the
@@ -41,7 +70,7 @@ pub struct Google {
 #[derive(Clone, Debug)]
 pub struct Sent {
     pub op: &'static str,
-    pub at: tokio::time::Instant,
+    pub at: Instant,
     pub status: Option<u16>,
     pub waited: Duration,
     pub took: Duration,
@@ -55,12 +84,14 @@ impl Google {
             tokens,
             base: Url::parse(API).expect("the API base is a valid URL"),
             backoff: Duration::from_secs(1),
+            quota_poll: Duration::from_secs(5),
+            quota_wait: Duration::from_secs(45),
             #[cfg(test)]
             sent: std::sync::Mutex::default(),
         })
     }
 
-    /// Against a local mock server, with millisecond backoff.
+    /// Against a local mock server, with millisecond waits.
     #[cfg(test)]
     pub fn at(base: &str, tokens: TokenSource) -> Self {
         Google {
@@ -68,6 +99,8 @@ impl Google {
             tokens,
             base: Url::parse(base).unwrap(),
             backoff: Duration::from_millis(1),
+            quota_poll: Duration::from_millis(5),
+            quota_wait: Duration::from_millis(45),
             sent: std::sync::Mutex::default(),
         }
     }
@@ -255,8 +288,10 @@ impl Google {
         url
     }
 
-    /// Sends with a fresh bearer token, retrying 429, 5xx, and transport failures. Every
-    /// request peek makes is a read or an idempotent `values.update`, so a retry is safe.
+    /// Sends with a fresh bearer token. A 5xx or a failed connection is retried with backoff.
+    /// A quota refusal asks again every `quota_poll`, or after Google's Retry-After if longer,
+    /// for up to `quota_wait`, then fails saying when the minute ends. Every request peek makes
+    /// is a read or an idempotent `values.update`, so a retry is safe.
     async fn send(
         &self,
         op: &'static str,
@@ -265,33 +300,47 @@ impl Google {
     ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
+        let mut first_refusal = None;
         loop {
             let token = self.tokens.bearer(scope).await?;
-            let started = tokio::time::Instant::now();
+            let started = Instant::now();
             let sent = request(&self.http)
                 .bearer_auth(token.expose_secret())
                 .send()
                 .await;
             let status = sent.as_ref().ok().map(|r| r.status().as_u16());
-            let done: Option<Result<Vec<u8>, Error>> = match sent {
-                Ok(response) if response.status().is_success() => Some(
+            let next = match sent {
+                Ok(response) if response.status().is_success() => Next::Done(
                     net::read_capped(response, net::MAX_BODY, HOST)
                         .await
                         .map_err(Error::from),
                 ),
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    if !(status == 429 || status >= 500) || attempt == RETRIES {
-                        let body = net::read_capped(response, net::MAX_ERROR_BODY, HOST)
-                            .await
-                            .unwrap_or_default();
-                        Some(Err(self.refusal(status, &body)))
+                Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    let refused: Instant = *first_refusal.get_or_insert(started);
+                    let wait =
+                        retry_after(&response).map_or(self.quota_poll, |r| r.max(self.quota_poll));
+                    if refused.elapsed() + wait > self.quota_wait {
+                        let rest = QUOTA_WINDOW.saturating_sub(refused.elapsed());
+                        Next::Done(Err(Error::QuotaExhausted {
+                            scope,
+                            retry_in: wait.max(rest).as_secs_f64().ceil() as u64,
+                        }))
                     } else {
-                        None
+                        Next::Wait(wait)
                     }
                 }
-                Err(e) if attempt < RETRIES && (e.is_timeout() || e.is_connect()) => None,
-                Err(e) => Some(Err(NetError::from_reqwest(HOST, &e).into())),
+                Ok(response) if response.status().is_server_error() && attempt < RETRIES => {
+                    Next::Backoff
+                }
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let body = net::read_capped(response, net::MAX_ERROR_BODY, HOST)
+                        .await
+                        .unwrap_or_default();
+                    Next::Done(Err(self.refusal(status, &body)))
+                }
+                Err(e) if attempt < RETRIES && (e.is_timeout() || e.is_connect()) => Next::Backoff,
+                Err(e) => Next::Done(Err(NetError::from_reqwest(HOST, &e).into())),
             };
             #[cfg(test)]
             self.sent.lock().expect("sent lock").push(Sent {
@@ -300,19 +349,22 @@ impl Google {
                 status,
                 waited,
                 took: started.elapsed(),
-                bytes: match &done {
-                    Some(Ok(body)) => body.len(),
+                bytes: match &next {
+                    Next::Done(Ok(body)) => body.len(),
                     _ => 0,
                 },
             });
             #[cfg(not(test))]
-            let _ = (op, status, started, waited);
-            if let Some(done) = done {
-                return done;
-            }
-            waited = self.delay(attempt);
+            let _ = (op, status, waited);
+            waited = match next {
+                Next::Done(done) => return done,
+                Next::Backoff => {
+                    attempt += 1;
+                    self.delay(attempt - 1)
+                }
+                Next::Wait(wait) => wait,
+            };
             tokio::time::sleep(waited).await;
-            attempt += 1;
         }
     }
 
@@ -711,32 +763,80 @@ mod tests {
         assert_eq!(values, [vec![vec![Cell::from("=SUM(A1:A3)")]]]);
     }
 
+    /// Google's 429 for the per-user read quota, as it arrives: no Retry-After header.
+    fn quota_refusal() -> ResponseTemplate {
+        ResponseTemplate::new(429).set_body_json(json!({
+            "error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded for quota metric 'Read requests'",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "RATE_LIMIT_EXCEEDED",
+                    "metadata": {"quota_limit": "ReadRequestsPerMinutePerUser",
+                        "quota_limit_value": "60"}}]}
+        }))
+    }
+
     #[tokio::test]
-    async fn a_rate_limited_read_is_retried_until_it_succeeds() {
+    async fn a_quota_refusal_asks_again_until_the_quota_reopens() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(SHEET))
-            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-                "error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}
-            })))
+            .respond_with(quota_refusal())
             .up_to_n_times(2)
             .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(SHEET))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "properties": {"title": "Q3 Budget"}, "sheets": []
             })))
             .expect(1)
             .mount(&server)
             .await;
-        let meta = google(&server, Scope::ReadOnly)
+        let g = google(&server, Scope::ReadOnly).await;
+        assert_eq!(g.meta(&id()).await.unwrap().title, "Q3 Budget");
+        let waits: Vec<_> = g.sent().iter().map(|s| s.waited).collect();
+        assert_eq!(waits, [Duration::ZERO, g.quota_poll, g.quota_poll]);
+    }
+
+    /// The call gives up `quota_wait` after the first refusal, and Google's refusals end within
+    /// the minute that began then.
+    #[tokio::test]
+    async fn a_refusal_that_outlasts_the_wait_says_when_the_minute_ends() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(quota_refusal())
+            .mount(&server)
+            .await;
+        let g = google(&server, Scope::ReadOnly).await;
+        let err = g.meta(&id()).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Google read quota exhausted; retry in ~60 s"
+        );
+        let asked = g.sent().len() as u32;
+        assert!(
+            (2..=g.quota_wait.as_millis() as u32 / g.quota_poll.as_millis() as u32 + 1)
+                .contains(&asked),
+            "asked {asked} times"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_past_the_wait_fails_at_once_with_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(quota_refusal().insert_header("retry-after", "120"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = google(&server, Scope::ReadOnly)
             .await
             .meta(&id())
             .await
-            .unwrap();
-        assert_eq!(meta.title, "Q3 Budget");
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Google read quota exhausted; retry in ~120 s"
+        );
     }
 
     #[tokio::test]

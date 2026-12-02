@@ -2,7 +2,7 @@ use super::gate::BlockReason;
 use super::model::{Alias, ColumnName, GridSize, TabTitle};
 use super::query::OpName;
 use crate::audit::AuditError;
-use crate::auth::{AuthError, ServiceAccountEmail};
+use crate::auth::{AuthError, Scope, ServiceAccountEmail};
 use crate::config::ConfigError;
 use crate::net::NetError;
 use crate::text::quoted;
@@ -62,7 +62,14 @@ pub enum Error {
          under APIs & Services > Library > Google Sheets API, wait a minute, then retry"
     )]
     ApiDisabled,
-    /// `code` is Google's `error.status`, such as `RESOURCE_EXHAUSTED`. The message is dropped,
+    /// Google counts requests per minute per user, reads and writes apart. `retry_in` is
+    /// Google's Retry-After, or when the minute that began at the first refusal ends.
+    #[error(
+        "Google {} quota exhausted; retry in ~{retry_in} s",
+        match scope { Scope::ReadOnly => "read", Scope::ReadWrite => "write" }
+    )]
+    QuotaExhausted { scope: Scope, retry_in: u64 },
+    /// `code` is Google's `error.status`, such as `INVALID_ARGUMENT`. The message is dropped,
     /// because it can quote the request.
     #[error("Google Sheets answered {status}{}. {}", if code.is_empty() { String::new() } else { format!(" {code}") }, api_hint(*status))]
     Api { status: u16, code: String },
@@ -82,7 +89,6 @@ pub enum Error {
 
 fn api_hint(status: u16) -> &'static str {
     match status {
-        429 => "The read quota is spent (about 60 requests a minute). Wait a minute, then retry",
         500.. => "Google is having trouble. Retry shortly",
         401 => "The access token was refused. Retry, and re-import the key if it persists",
         400 => "Google refused the request. If a tab was just renamed or resized, retry",
