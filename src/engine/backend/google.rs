@@ -39,10 +39,13 @@ pub struct Google {
     backoff: Duration,
     /// How often a refused request asks again.
     quota_poll: Duration,
-    /// How long after its first refusal a call keeps asking before it fails with when to
+    /// How long after the first refusal reads keep asking before they fail with when to
     /// retry. Live, Google admitted again 11 to 40 seconds after its first refusal, and this
     /// still ends inside the 60 seconds many MCP clients allow a tool call.
     quota_wait: Duration,
+    /// When the read quota's current run of refusals began. Every request measures its wait
+    /// from here, so the several requests of one tool call wait `quota_wait` in all, not each.
+    reads_refused: std::sync::Mutex<Option<Instant>>,
     #[cfg(test)]
     sent: std::sync::Mutex<Vec<Sent>>,
 }
@@ -86,6 +89,7 @@ impl Google {
             backoff: Duration::from_secs(1),
             quota_poll: Duration::from_secs(5),
             quota_wait: Duration::from_secs(45),
+            reads_refused: std::sync::Mutex::default(),
             #[cfg(test)]
             sent: std::sync::Mutex::default(),
         })
@@ -101,6 +105,7 @@ impl Google {
             backoff: Duration::from_millis(1),
             quota_poll: Duration::from_millis(5),
             quota_wait: Duration::from_millis(45),
+            reads_refused: std::sync::Mutex::default(),
             sent: std::sync::Mutex::default(),
         }
     }
@@ -302,7 +307,6 @@ impl Google {
     ) -> Result<Vec<u8>, Error> {
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
-        let mut first_refusal = None;
         loop {
             let token = self.tokens.bearer(scope).await?;
             let started = Instant::now();
@@ -318,7 +322,11 @@ impl Google {
                         .map_err(Error::from),
                 ),
                 Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
-                    let refused: Instant = *first_refusal.get_or_insert(started);
+                    let refused = match scope {
+                        Scope::ReadOnly => self.reads_refused_since(started),
+                        // Writes have their own quota, and a refused write never waits.
+                        Scope::ReadWrite => started,
+                    };
                     let wait =
                         retry_after(&response).map_or(self.quota_poll, |r| r.max(self.quota_poll));
                     if scope == Scope::ReadWrite || refused.elapsed() + wait > self.quota_wait {
@@ -367,6 +375,16 @@ impl Google {
                 Next::Wait(wait) => wait,
             };
             tokio::time::sleep(waited).await;
+        }
+    }
+
+    /// The start of the read quota's current run of refusals, which a refusal at `now` begins
+    /// when none began within the minute, since Google's refusals end within it.
+    fn reads_refused_since(&self, now: Instant) -> Instant {
+        let mut since = self.reads_refused.lock().expect("refusal lock");
+        match *since {
+            Some(began) if began.elapsed() < QUOTA_WINDOW => began,
+            _ => *since.insert(now),
         }
     }
 
@@ -819,6 +837,27 @@ mod tests {
             (2..=g.quota_wait.as_millis() as u32 / g.quota_poll.as_millis() as u32 + 1)
                 .contains(&asked),
             "asked {asked} times"
+        );
+    }
+
+    /// One tool call sends several requests. Once the first has waited `quota_wait`, the next
+    /// one refused in the same minute fails at once rather than waiting again.
+    #[tokio::test]
+    async fn the_requests_of_one_call_share_one_wait() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(quota_refusal())
+            .mount(&server)
+            .await;
+        let g = google(&server, Scope::ReadOnly).await;
+        g.meta(&id()).await.unwrap_err();
+        let first = g.sent().len();
+        assert!(first >= 2, "the first request waited: asked {first} times");
+        let err = g.meta(&id()).await.unwrap_err();
+        assert_eq!(g.sent().len() - first, 1, "the second request asked once");
+        assert!(
+            matches!(err, Error::QuotaExhausted { retry_in, .. } if (59..=60).contains(&retry_in)),
+            "{err}"
         );
     }
 
