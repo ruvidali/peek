@@ -45,7 +45,7 @@ To try the TUI without a key, run `cargo run --features demo -- open demo`. It o
    peek sheet add https://docs.google.com/spreadsheets/d/<id>/edit --alias accounts
    ```
 
-   `sheet add` lists the columns it blocks for agents. peek blocks a column when its header names contact data, such as Email, Phone, Address, or Postcode. It also blocks a column when any of its first 200 filled cells is an email address.
+   `sheet add` lists the columns it blocks for agents. peek blocks a column when its header names contact data, such as Email, Phone, Address, or Postcode. It also blocks a column when any of its first 200 data rows holds an email address.
 
 3. Block a column that the rules miss, or open one that they block by mistake:
 

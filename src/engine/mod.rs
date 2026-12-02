@@ -465,7 +465,7 @@ impl<P: Principal> Peek<P> {
         let sniff: Vec<Vec<Range>> = tabs
             .iter()
             .zip(&unsniffed)
-            .map(|(t, u)| runs(t, u.to_sniff(), 1..1 + gate::SNIFF_CELLS as u32))
+            .map(|(t, u)| runs(t, u.to_sniff(), 1..1 + gate::SNIFF_ROWS))
             .collect();
         let samples = self.read_columns(id, &sniff).await?;
         Ok(unsniffed

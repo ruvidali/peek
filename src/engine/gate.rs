@@ -7,8 +7,10 @@ use super::error::{Error, Hint};
 use super::model::{Cell, Col, ColumnName, Columns};
 use crate::config::SheetEntry;
 
-/// The sniff reads at most this many non-empty cells per column.
-pub const SNIFF_CELLS: usize = 200;
+/// The sniff reads each column's first this many data rows, rows 2 to 201, whatever else was
+/// read. So an agent, which reads only these rows, and a human, whose describe scans more,
+/// see the same verdict.
+pub const SNIFF_ROWS: u32 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockReason {
@@ -83,7 +85,8 @@ impl Unsniffed {
             .map(|(column, _)| column.col)
     }
 
-    /// `sample` holds the first data rows of at least the `to_sniff` columns.
+    /// `sample` holds at least the first `SNIFF_ROWS` data rows of the `to_sniff` columns.
+    /// Rows past them are ignored.
     pub fn sniff(self, sample: &Columns) -> ColumnGate {
         let columns = self
             .columns
@@ -298,8 +301,7 @@ fn words(header: &str) -> Vec<String> {
 fn has_email_values(cells: &[Cell]) -> bool {
     cells
         .iter()
-        .filter(|cell| !cell.is_empty())
-        .take(SNIFF_CELLS)
+        .take(SNIFF_ROWS as usize)
         .any(|cell| matches!(cell, Cell::Text(t) if is_email(t)))
 }
 
@@ -446,20 +448,20 @@ mod tests {
         assert_eq!(prose.columns()[1].blocked, None);
     }
 
+    /// Rows, not filled cells, so a sparse column is judged on the rows an agent reads.
     #[test]
-    fn sniff_reads_the_first_200_non_empty_cells() {
+    fn sniff_reads_the_first_200_data_rows() {
         let column = |email_at: usize| {
-            let mut cells: Vec<Vec<Cell>> = (0..300).map(|_| vec![Cell::from("plain")]).collect();
-            cells.insert(5, vec![Cell::Empty]);
+            let mut cells: Vec<Vec<Cell>> = (0..300).map(|_| vec![Cell::Empty]).collect();
             cells[email_at] = vec![Cell::from("ann@example.com")];
             agent_gate(&["Col F"], &cells, &sheet(&[], &[])).columns()[0].blocked
         };
         assert_eq!(
-            column(200),
+            column(199),
             Some(BlockReason::EmailValues),
-            "200th non-empty cell is sniffed"
+            "row 201 is sniffed"
         );
-        assert_eq!(column(201), None, "201st non-empty cell is past the sniff");
+        assert_eq!(column(200), None, "row 202 is past the sniff");
     }
 
     #[test]

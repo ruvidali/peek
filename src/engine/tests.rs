@@ -497,6 +497,52 @@ async fn numeric_columns_formatted_as_dates_are_dates() {
     );
 }
 
+/// A human's describe scans 5,000 rows and an agent's sniff reads 200, so the human's "blocked
+/// for agents" is judged on the agent's rows: an email in row 252 of a sparse column blocks
+/// nothing, and one in row 102 blocks the column for both.
+#[tokio::test]
+async fn a_human_is_told_the_blocks_agents_get() {
+    let f = Fixture::new();
+    let mut tab = vec![vec![
+        Cell::from("Type"),
+        Cell::from("Late"),
+        Cell::from("Early"),
+    ]];
+    for i in 0..300 {
+        let email = |at: usize| match i == at {
+            true => Cell::from("ann@example.com"),
+            false => Cell::Empty,
+        };
+        tab.push(vec![Cell::from("x"), email(250), email(100)]);
+    }
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tab));
+    let accesses = |book: Workbook| -> Vec<ColumnAccess> {
+        book.tabs[0].columns.iter().map(|c| c.access).collect()
+    };
+    let human = Peek::with_memory(Home::at(f.dir.path()), book.clone(), Human::for_test());
+    let agent = Peek::with_memory(Home::at(f.dir.path()), book, Agent);
+    let text = ColumnKind::Text;
+    assert_eq!(
+        accesses(human.describe(&sheet("accounts")).await.unwrap()),
+        [
+            ColumnAccess::Open(text),
+            ColumnAccess::Open(text),
+            ColumnAccess::AgentsBlocked {
+                kind: text,
+                reason: BlockReason::EmailValues
+            },
+        ]
+    );
+    assert_eq!(
+        accesses(agent.describe(&sheet("accounts")).await.unwrap()),
+        [
+            ColumnAccess::Open(text),
+            ColumnAccess::Open(text),
+            ColumnAccess::Blocked(BlockReason::EmailValues),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn describe_counts_at_least_when_the_scan_budget_runs_out() {
     let f = Fixture::new();
