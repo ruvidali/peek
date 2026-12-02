@@ -207,8 +207,10 @@ impl ColumnGate {
 
 /// Blank headers name nothing, so their columns are left out. A header that repeats an earlier
 /// one, compared case-insensitively, is named with its column letter, so every column is
-/// reachable by a name of its own.
+/// reachable by a name of its own. The letter is added again while the name is taken by any
+/// header in the row or any earlier name, so a rule can never name two columns at once.
 fn named(header: &[Cell]) -> Vec<GatedColumn> {
+    let headers: Vec<ColumnName> = header.iter().filter_map(ColumnName::from_header).collect();
     let mut columns: Vec<GatedColumn> = Vec::new();
     for (cell, i) in header.iter().zip(0..) {
         let Some(header) = ColumnName::from_header(cell) else {
@@ -216,7 +218,13 @@ fn named(header: &[Cell]) -> Vec<GatedColumn> {
         };
         let col = Col(i);
         let name = if columns.iter().any(|c| c.header.matches(header.as_str())) {
-            ColumnName::new(format!("{header} ({})", col.letters()))
+            let names = headers.iter().chain(columns.iter().map(|c| &c.name));
+            let taken = |name: &str| names.clone().any(|n| n.matches(name));
+            let mut name = format!("{header} ({})", col.letters());
+            while taken(&name) {
+                name = format!("{name} ({})", col.letters());
+            }
+            ColumnName::new(name)
         } else {
             header.clone()
         };
@@ -590,6 +598,31 @@ mod tests {
         for plain in ["Ref", "Ref (C", "Ref ()", "Ref (C2)", "(C)"] {
             assert_eq!(repeated_header(plain), None, "{plain:?}");
         }
+    }
+
+    /// A literal header may look like a repeat's name. Generated names step around it, so an
+    /// unblock that names it opens that one column.
+    #[test]
+    fn a_repeats_name_never_takes_a_literal_header() {
+        let names = |headers: &[&str]| -> Vec<String> {
+            let gate = agent_gate(headers, &[], &sheet(&[], &[]));
+            gate.columns().iter().map(|c| c.name.to_string()).collect()
+        };
+        assert_eq!(
+            names(&["Phone", "Phone (C)", "phone"]),
+            ["Phone", "Phone (C)", "phone (C) (C)"]
+        );
+        assert_eq!(
+            names(&["Ref", "ref", "Ref (B)"]),
+            ["Ref", "ref (B) (B)", "Ref (B)"]
+        );
+        let gate = agent_gate(
+            &["Phone", "Phone (C)", "phone"],
+            &[],
+            &sheet(&[], &["Phone (C)"]),
+        );
+        let allowed: Vec<_> = gate.allowed().map(|c| c.col()).collect();
+        assert_eq!(allowed, [Col(1)]);
     }
 
     #[test]
