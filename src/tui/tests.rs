@@ -503,6 +503,7 @@ fn workbook(rows: u32) -> Workbook {
             data_rows: RowCount::Exact(rows),
             columns: vec![ColumnInfo {
                 name: ColumnName::new("Entry"),
+                header: ColumnName::new("Entry"),
                 col: Col(0),
                 access: ColumnAccess::Open(ColumnKind::Text),
             }],

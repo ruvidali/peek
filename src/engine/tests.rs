@@ -607,6 +607,37 @@ async fn a_repeated_header_is_reachable_by_its_column_letter() {
     );
 }
 
+/// A block saved as `Ref (C)` still holds after a column is inserted at A, which renames that
+/// column `Ref (D)`: every column headed Ref is blocked, and none is read below its header.
+#[tokio::test]
+async fn a_block_under_a_repeats_name_survives_a_column_insert() {
+    let f = Fixture::new();
+    write_config(
+        f.dir.path(),
+        &format!(
+            "[[sheet]]\nalias = \"accounts\"\nid = \"{ID}\"\nagent = \"read\"\n\
+             blocked_columns = [\"Ref (C)\"]\n"
+        ),
+    );
+    let t = |s: &str| Cell::from(s);
+    let tab = rows(&[
+        &[t("Region"), t("Ref"), t("Amount"), t("Ref")],
+        &[t("North"), t("a"), t("1"), t("SECRET")],
+    ]);
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tab));
+    let agent = Peek::with_memory(Home::at(f.dir.path()), book.clone(), Agent);
+    let all = on_accounts(vec![], select(&[], Limit::default(), None));
+    let p = page(agent.query(&sheet("accounts"), all).await);
+    assert_eq!(p.columns, ["Region", "Amount"].map(ColumnName::new));
+    for read in book.value_reads() {
+        let (top, bottom) = (read.rect.top_left(), read.rect.bottom_right());
+        let refs = [Col(1), Col(3)]
+            .iter()
+            .any(|c| (top.col..=bottom.col).contains(c));
+        assert!(!refs || bottom.row.0 == 0, "{read} reads a Ref column");
+    }
+}
+
 /// Describe's count of a tab longer than its scan is a lower bound, so a count after it probes
 /// only the rows below the scan.
 #[tokio::test]

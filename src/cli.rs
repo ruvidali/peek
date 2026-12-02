@@ -405,15 +405,12 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
     let book = connect(home, human)?
         .describe(&SpreadsheetRef::Id(id))
         .await?;
-    let headers: Vec<&ColumnName> = book
-        .tabs
-        .iter()
-        .flat_map(|t| t.columns.iter().map(|c| &c.name))
-        .collect();
-    let Some(header) = headers.iter().find(|h| h.matches(column)) else {
-        let mut all: Vec<String> = headers
+    let Some(header) = rule_name(&book, column, rule) else {
+        let mut all: Vec<String> = book
+            .tabs
             .iter()
-            .map(|h| SafeText::new(h.as_str()).to_string())
+            .flat_map(|t| &t.columns)
+            .map(|c| SafeText::new(c.name.as_str()).to_string())
             .collect();
         all.dedup();
         return Err(CliError::Usage(format!(
@@ -446,7 +443,28 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
         "ok  \"{}\" on {alias} is now {now}, on every tab",
         SafeText::new(header.as_str())
     ));
+    if !header.matches(column) {
+        emit(&format!(
+            "    \"{}\" repeats that header, so the block covers every column under it",
+            SafeText::new(column)
+        ));
+    }
     Ok(())
+}
+
+/// What `set_column` stores for the column `column` names. A block is stored under the
+/// header, which covers every repeat and still holds when columns move. An unblock keeps the
+/// column's own name, so it opens one column, and nothing once a move changes its letter.
+fn rule_name<'a>(book: &'a Workbook, column: &str, rule: Rule) -> Option<&'a ColumnName> {
+    let found = book
+        .tabs
+        .iter()
+        .flat_map(|t| &t.columns)
+        .find(|c| c.name.matches(column))?;
+    Some(match rule {
+        Rule::Block => &found.header,
+        Rule::Unblock => &found.name,
+    })
 }
 
 /// The TUI, at an interactive terminal only.
@@ -506,6 +524,7 @@ mod tests {
         use crate::engine::{ColumnInfo, TabSummary};
         let column = |name: &str, col: u32, access| ColumnInfo {
             name: ColumnName::new(name),
+            header: ColumnName::new(name),
             col: Col(col),
             access,
         };
@@ -563,6 +582,37 @@ mod tests {
                 "  row 1 has no headers, so agents can name no column",
             ]
         );
+    }
+
+    /// A block is stored under the header, so it covers every repeat wherever columns move.
+    /// An unblock keeps the repeat's own name, so it opens that one column.
+    #[test]
+    fn a_block_is_stored_under_the_header_and_an_unblock_under_the_name() {
+        use crate::engine::model::{Col, ColumnKind, GridSize, TabId, TabTitle};
+        use crate::engine::{ColumnInfo, TabSummary};
+        let column = |name: &str, header: &str, col: u32| ColumnInfo {
+            name: ColumnName::new(name),
+            header: ColumnName::new(header),
+            col: Col(col),
+            access: ColumnAccess::Open(ColumnKind::Text),
+        };
+        let book = Workbook {
+            id: SpreadsheetId::parse(crate::config::tests::ID).unwrap(),
+            title: "Q3".to_owned(),
+            tabs: vec![TabSummary {
+                id: TabId(0),
+                title: TabTitle::new("Accounts"),
+                index: 0,
+                grid: GridSize { rows: 2, cols: 3 },
+                data_rows: RowCount::Exact(1),
+                columns: vec![column("Ref", "Ref", 0), column("Ref (C)", "Ref", 2)],
+            }],
+        };
+        let stored = |typed: &str, rule| rule_name(&book, typed, rule).map(ColumnName::as_str);
+        assert_eq!(stored(" ref (c) ", Rule::Block), Some("Ref"));
+        assert_eq!(stored("Ref (C)", Rule::Unblock), Some("Ref (C)"));
+        assert_eq!(stored("Ref", Rule::Unblock), Some("Ref"));
+        assert_eq!(stored("Ref (B)", Rule::Block), None);
     }
 
     #[test]

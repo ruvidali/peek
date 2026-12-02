@@ -54,6 +54,8 @@ To try the TUI without a key, run `cargo run --features demo -- open demo`. It o
    peek sheet unblock accounts "Contact Status"
    ```
 
+   A header used twice names its second column with the column letter, as `Ref (C)`. Blocking either name blocks every column under that header, so the block holds when columns move. Unblocking `Ref (C)` opens only that column, and opens nothing once a move changes its letter.
+
    To see what agents will see, run `peek auth verify accounts`.
 
 4. Add peek to your MCP client's configuration:

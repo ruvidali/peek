@@ -85,7 +85,10 @@ pub struct TabSummary {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnInfo {
+    /// Unique in the tab: a repeated header is named with its column letter, as `type (K)`.
     pub name: ColumnName,
+    /// The header cell as written, shared by every repeat.
+    pub header: ColumnName,
     pub col: Col,
     pub access: ColumnAccess,
 }
@@ -741,6 +744,7 @@ fn summarize(scan: Scan, access: &Access) -> TabSummary {
         .iter()
         .map(|c| ColumnInfo {
             name: c.name.clone(),
+            header: c.header.clone(),
             col: c.col,
             access: match (c.blocked, access) {
                 (None, _) => ColumnAccess::Open(kind(c.col)),

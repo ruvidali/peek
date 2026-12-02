@@ -35,7 +35,7 @@ pub struct GatedColumn {
     /// Unique in the tab: a repeated header is named with its column letter, as `type (K)`.
     pub name: ColumnName,
     /// The header cell as written, which the contact patterns read.
-    header: ColumnName,
+    pub header: ColumnName,
     pub col: Col,
     pub blocked: Option<BlockReason>,
 }
@@ -111,13 +111,23 @@ impl ColumnGate {
     /// `sheet` is the registry entry, whose column lists override the built-in rules. A list
     /// may name a column by its header, which covers every repeat, or by its name in the tab.
     /// An unregistered sheet has no lists.
+    ///
+    /// A repeat's name holds its column letter, so it goes stale when columns move. A block
+    /// under a name no column has now, such as `Ref (C)`, blocks every column headed `Ref`.
+    /// An unblock under such a name opens nothing.
     pub fn for_agent(header: &[Cell], sheet: Option<&SheetEntry>) -> Unsniffed {
         let lists = |pick: fn(&SheetEntry) -> &[ColumnName]| sheet.map_or(&[][..], pick);
         let (blocked, unblocked) = (
             lists(|s| &s.blocked_columns),
             lists(|s| &s.unblocked_columns),
         );
-        let columns = named(header)
+        let named = named(header);
+        let moved: Vec<&str> = blocked
+            .iter()
+            .filter(|n| !named.iter().any(|c| n.matches(c.name.as_str())))
+            .filter_map(|n| repeated_header(n.as_str()))
+            .collect();
+        let columns = named
             .into_iter()
             .map(|column| {
                 let listed = |list: &[ColumnName]| {
@@ -125,7 +135,7 @@ impl ColumnGate {
                         n.matches(column.name.as_str()) || n.matches(column.header.as_str())
                     })
                 };
-                let rule = if listed(blocked) {
+                let rule = if listed(blocked) || moved.iter().any(|h| column.header.matches(h)) {
                     Rule::Blocked(BlockReason::Configured)
                 } else if listed(unblocked) {
                     Rule::Allowed
@@ -218,6 +228,13 @@ fn named(header: &[Cell]) -> Vec<GatedColumn> {
         });
     }
     columns
+}
+
+/// The header in a repeat's name, `Ref` in `Ref (C)`.
+fn repeated_header(name: &str) -> Option<&str> {
+    let (header, letters) = name.trim().strip_suffix(')')?.rsplit_once(" (")?;
+    let letters = !letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic());
+    letters.then_some(header.trim())
 }
 
 #[derive(Clone, Copy)]
@@ -541,6 +558,38 @@ mod tests {
             both.columns().iter().all(|c| c.blocked.is_some()),
             "a rule naming the header covers every repeat"
         );
+    }
+
+    /// Rules saved under a repeat's name before a column was inserted at A. The block falls
+    /// back to every column under the header. The unblock opens nothing.
+    #[test]
+    fn a_rule_under_a_moved_repeats_name_fails_closed() {
+        let blocked = |names: &[&str], rules: &SheetEntry| -> Vec<bool> {
+            let gate = agent_gate(names, &[], rules);
+            gate.columns().iter().map(|c| c.blocked.is_some()).collect()
+        };
+        let block = sheet(&["Ref (C)"], &[]);
+        assert_eq!(
+            blocked(&["Ref", "Amount", "Ref"], &block),
+            [false, false, true]
+        );
+        assert_eq!(
+            blocked(&["Region", "Ref", "Amount", "Ref"], &block),
+            [false, true, false, true]
+        );
+        let unblock = sheet(&[], &["Email (C)"]);
+        assert_eq!(
+            blocked(&["Email", "Notes", "Email"], &unblock),
+            [true, false, false]
+        );
+        assert_eq!(
+            blocked(&["Region", "Email", "Notes", "Email"], &unblock),
+            [false, true, false, true]
+        );
+        assert_eq!(repeated_header(" Ref (AB) "), Some("Ref"));
+        for plain in ["Ref", "Ref (C", "Ref ()", "Ref (C2)", "(C)"] {
+            assert_eq!(repeated_header(plain), None, "{plain:?}");
+        }
     }
 
     #[test]
