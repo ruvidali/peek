@@ -331,6 +331,45 @@ async fn revoking_a_grant_reaches_a_running_agent_on_its_next_call() {
     assert!(agent.list().unwrap().is_empty());
 }
 
+/// `peek sheet block` while `peek mcp` runs: the next call, inside the 30 seconds the gate is
+/// cached for, finds the column blocked and requests none of its values.
+#[tokio::test(start_paused = true)]
+async fn a_block_reaches_a_running_agent_on_its_next_call() {
+    let f = Fixture::new();
+    let agent = f.agent();
+    let status = || on_accounts(vec![], select(&["Status"], Limit::default(), None));
+    agent.describe(&sheet("accounts")).await.unwrap();
+    page(agent.query(&sheet("accounts"), status()).await);
+    write_config(
+        f.dir.path(),
+        &format!(
+            "[[sheet]]\nalias = \"accounts\"\nid = \"{ID}\"\nagent = \"read\"\n\
+             blocked_columns = [\"Name\", \"Status\"]\n"
+        ),
+    );
+    let before = f.book.value_reads().len();
+    assert!(matches!(
+        agent.query(&sheet("accounts"), status()).await,
+        Err(Error::ColumnBlocked {
+            reason: BlockReason::Configured,
+            ..
+        })
+    ));
+    let book = agent.describe(&sheet("accounts")).await.unwrap();
+    assert_eq!(
+        book.tabs[0].columns[2].access,
+        ColumnAccess::Blocked(BlockReason::Configured)
+    );
+    let status_col = Col(2);
+    for read in &f.book.value_reads()[before..] {
+        let (top, bottom) = (read.rect.top_left(), read.rect.bottom_right());
+        assert!(
+            !(top.col..=bottom.col).contains(&status_col) || bottom.row.0 == 0,
+            "{read} reads Status below its header after the block"
+        );
+    }
+}
+
 /// Google allows about 60 read requests a minute. An agent's usual run, list_tabs and
 /// get_headers (a describe each), then counts by two columns and the first again, reads each
 /// thing once: the describe is reused, and so are the tab's gate and each loaded column.

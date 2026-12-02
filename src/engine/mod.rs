@@ -34,7 +34,7 @@ use crate::auth::ServiceAccountEmail;
 use crate::auth::{ServiceAccountKey, TokenSource};
 use crate::config::{Config, Grant, Home, SheetEntry};
 use backend::{Render, Sheets, TabMeta, Values};
-use cache::{Cache, Layout, SnapshotKey, Tab};
+use cache::{Cache, Layout, SheetKey, SnapshotKey, Tab};
 use change::Check;
 use error::Hint;
 use gate::ColumnGate;
@@ -124,6 +124,17 @@ enum Access {
     Human(Option<SheetEntry>),
 }
 
+impl Access {
+    /// What this principal's reads of `id` are cached under.
+    fn key(&self, id: &SpreadsheetId) -> SheetKey {
+        let entry = match self {
+            Access::Agent(entry) => Some(entry),
+            Access::Human(entry) => entry.as_ref(),
+        };
+        SheetKey::new(id, entry)
+    }
+}
+
 /// One tab's first `SCAN_ROWS` data rows, as far as this principal may read them, the gate
 /// agents see the tab through, and the columns formatted as dates.
 struct Scan {
@@ -194,17 +205,19 @@ impl<P: Principal> Peek<P> {
 
     /// Every tab's grid, data row count, and typed headers, with the number formats under each
     /// header read alongside. Each step is one request however many tabs there are, and the
-    /// workbook is reused for 30 seconds, its row counts by queries too.
+    /// workbook is reused for 30 seconds under the same config rules, its row counts by
+    /// queries too.
     pub async fn describe(&self, sheet: &SpreadsheetRef) -> Result<Workbook, Error> {
         let (id, access) = self.resolve(sheet)?;
-        let book = match self.cache.workbooks.get(&id) {
+        let key = access.key(&id);
+        let book = match self.cache.workbooks.get(&key) {
             Some(book) => book,
             None => {
-                let book = self.read_workbook(&id, &access).await?;
+                let book = self.read_workbook(&key, &access).await?;
                 for tab in &book.tabs {
-                    self.cache.extents.put((id.clone(), tab.id), tab.data_rows);
+                    self.cache.extents.put((key.clone(), tab.id), tab.data_rows);
                 }
-                self.cache.workbooks.put(id.clone(), book.clone());
+                self.cache.workbooks.put(key, book.clone());
                 book
             }
         };
@@ -226,10 +239,11 @@ impl<P: Principal> Peek<P> {
     /// An agent's tabs are scanned through its layout, so no request ever names a blocked
     /// column below its header. A human's are read whole in one request, which also yields the
     /// layout its queries use.
-    async fn read_workbook(&self, id: &SpreadsheetId, access: &Access) -> Result<Workbook, Error> {
+    async fn read_workbook(&self, key: &SheetKey, access: &Access) -> Result<Workbook, Error> {
+        let id = &key.id;
         let (title, scans) = match access {
             Access::Agent(_) => {
-                let layout = self.layout(id, access).await?;
+                let layout = self.layout(key, access).await?;
                 let tabs: Vec<TabMeta> = layout.tabs.iter().map(|t| t.meta.clone()).collect();
                 let allowed: Vec<Vec<Range>> = layout
                     .tabs
@@ -286,7 +300,7 @@ impl<P: Principal> Peek<P> {
                     title: meta.title.clone(),
                     tabs,
                 };
-                self.cache.layouts.put(id.clone(), Arc::new(layout));
+                self.cache.layouts.put(key.clone(), Arc::new(layout));
                 (meta.title, scans)
             }
         };
@@ -315,12 +329,13 @@ impl<P: Principal> Peek<P> {
     }
 
     /// The sheet's tabs and the gate each one's columns resolve through, reused for 30
-    /// seconds. Reading them takes meta and row 1, and for an agent the sniff rows of the
-    /// columns no header or config rule decided.
-    async fn layout(&self, id: &SpreadsheetId, access: &Access) -> Result<Arc<Layout>, Error> {
-        if let Some(layout) = self.cache.layouts.get(id) {
+    /// seconds under the same config rules. Reading them takes meta and row 1, and for an agent
+    /// the sniff rows of the columns no header or config rule decided.
+    async fn layout(&self, key: &SheetKey, access: &Access) -> Result<Arc<Layout>, Error> {
+        if let Some(layout) = self.cache.layouts.get(key) {
             return Ok(layout);
         }
+        let id = &key.id;
         let meta = self.sheets.meta(id).await?;
         let gates = match access {
             Access::Agent(entry) => self.agent_gates(id, &meta.tabs, entry).await?,
@@ -341,7 +356,7 @@ impl<P: Principal> Peek<P> {
             title: meta.title,
             tabs,
         });
-        self.cache.layouts.put(id.clone(), layout.clone());
+        self.cache.layouts.put(key.clone(), layout.clone());
         Ok(layout)
     }
 
@@ -353,7 +368,8 @@ impl<P: Principal> Peek<P> {
     /// snapshot by any query touching the same columns.
     pub async fn query(&self, sheet: &SpreadsheetRef, query: Query) -> Result<QueryResult, Error> {
         let (id, access) = self.resolve(sheet)?;
-        let layout = self.layout(&id, &access).await?;
+        let key = access.key(&id);
+        let layout = self.layout(&key, &access).await?;
         let i = tab_index(layout.tabs.iter().map(|t| &t.meta.title), &query.tab)?;
         let Tab { meta: tab, gate } = &layout.tabs[i];
         let readable: Vec<Col> = match &access {
@@ -361,12 +377,12 @@ impl<P: Principal> Peek<P> {
             Access::Human(_) => every(tab).collect(),
         };
         let plan = Plan::resolve(query.filters, query.shape, gate)?;
-        let key = SnapshotKey::new(&id, tab.id, plan.columns());
-        let snapshot = match self.cache.snapshots.get(&key) {
+        let loaded = SnapshotKey::new(&key, tab.id, plan.columns());
+        let snapshot = match self.cache.snapshots.get(&loaded) {
             Some(snapshot) => snapshot,
             None => {
-                let snapshot = Arc::new(self.load(&id, tab, &plan, &readable).await?);
-                self.cache.snapshots.put(key, snapshot.clone());
+                let snapshot = Arc::new(self.load(&key, tab, &plan, &readable).await?);
+                self.cache.snapshots.put(loaded, snapshot.clone());
                 snapshot
             }
         };
@@ -395,11 +411,12 @@ impl<P: Principal> Peek<P> {
     /// the rows already known to hold data.
     async fn load(
         &self,
-        id: &SpreadsheetId,
+        key: &SheetKey,
         tab: &TabMeta,
         plan: &Plan,
         readable: &[Col],
     ) -> Result<TabSnapshot, Error> {
+        let id = &key.id;
         let planned: Vec<Col> = plan.columns().iter().map(|c| c.col()).collect();
         let wanted = runs(tab, planned.iter().copied(), 1..tab.grid.rows);
         let loaded = self.read_columns(id, &[wanted]).await?.remove(0);
@@ -413,8 +430,8 @@ impl<P: Principal> Peek<P> {
             .map(|(_, cells)| cells.len())
             .max()
             .unwrap_or(0) as u32;
-        let key = (id.clone(), tab.id);
-        let rows = match self.cache.extents.get(&key) {
+        let extent = (key.clone(), tab.id);
+        let rows = match self.cache.extents.get(&extent) {
             Some(RowCount::Exact(rows)) => rows.max(seen),
             known => {
                 let filled = match known {
@@ -424,7 +441,7 @@ impl<P: Principal> Peek<P> {
                 let others = readable.iter().copied().filter(|c| !planned.contains(c));
                 let below = runs(tab, others, 1 + filled..tab.grid.rows);
                 let rows = filled + self.sheets.extent(id, &below).await?;
-                self.cache.extents.put(key, RowCount::Exact(rows));
+                self.cache.extents.put(extent, RowCount::Exact(rows));
                 rows
             }
         };
