@@ -1,7 +1,7 @@
 //! Google Sheets API v4 over HTTPS. The wire types are private to this file: domain types go
 //! in, and `Meta`, `Values`, and counts come out. Every request carries a bearer token no wider
-//! than the operation needs. 5xx answers are retried with jittered backoff, and quota refusals
-//! wait for the quota's minute to reopen.
+//! than the operation needs. 5xx answers are retried with jittered backoff, and a refused read
+//! waits for the quota's minute to reopen.
 
 use super::{Meta, Render, TabMeta, Values};
 use crate::auth::{Scope, ServiceAccountEmail, TokenSource};
@@ -289,9 +289,11 @@ impl Google {
     }
 
     /// Sends with a fresh bearer token. A 5xx or a failed connection is retried with backoff.
-    /// A quota refusal asks again every `quota_poll`, or after Google's Retry-After if longer,
-    /// for up to `quota_wait`, then fails saying when the minute ends. Every request peek makes
-    /// is a read or an idempotent `values.update`, so a retry is safe.
+    /// A quota refusal of a read asks again every `quota_poll`, or after Google's Retry-After if
+    /// longer, for up to `quota_wait`, then fails saying when the minute ends. A refused write
+    /// fails at once: `apply` has just compared the target, and waiting would widen the window
+    /// in which an edit made elsewhere is overwritten, so the user proposes again instead.
+    /// Every request peek makes is a read or an idempotent `values.update`, so a retry is safe.
     async fn send(
         &self,
         op: &'static str,
@@ -319,7 +321,7 @@ impl Google {
                     let refused: Instant = *first_refusal.get_or_insert(started);
                     let wait =
                         retry_after(&response).map_or(self.quota_poll, |r| r.max(self.quota_poll));
-                    if refused.elapsed() + wait > self.quota_wait {
+                    if scope == Scope::ReadWrite || refused.elapsed() + wait > self.quota_wait {
                         let rest = QUOTA_WINDOW.saturating_sub(refused.elapsed());
                         Next::Done(Err(Error::QuotaExhausted {
                             scope,
@@ -836,6 +838,32 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Google read quota exhausted; retry in ~120 s"
+        );
+    }
+
+    /// Waiting would stretch the time between `apply`'s compare and its write.
+    #[tokio::test]
+    async fn a_refused_write_fails_at_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(quota_refusal())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let block = Block::from_rows(vec![vec!["x".into()]]).unwrap();
+        let err = google(&server, Scope::ReadWrite)
+            .await
+            .put(
+                &id(),
+                &range("Accounts", 1, 0, 1, 1),
+                &block,
+                WriteMode::Raw,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Google write quota exhausted; retry in ~60 s"
         );
     }
 
