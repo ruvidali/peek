@@ -1042,60 +1042,132 @@ async fn a_formula_edit_is_written_user_entered_and_applies_once() {
     assert_eq!(puts, ["put user-entered 'Accounts'!G2"]);
 }
 
-/// Against Google itself. Needs the installed key (or `PEEK_CREDENTIALS`) and
-/// `PEEK_LIVE_SHEET` set to a sheet shared with its service account:
+/// Against Google itself, as an agent works through `peek mcp`: list_tabs and get_headers,
+/// then per tab a bare count, counts grouped by two columns and by every repeat of a repeated
+/// header, the first again, and a page of rows. Google allows 60 read requests a minute, so
+/// each step's request count is asserted. It prints counts, names, kinds, and request costs,
+/// never a cell value. Needs the installed key (or `PEEK_CREDENTIALS`) and `PEEK_LIVE_SHEET`
+/// set to a sheet shared with its service account:
 /// `PEEK_LIVE_SHEET=<id> cargo test live_ -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "reads a real spreadsheet; needs the installed key and PEEK_LIVE_SHEET"]
-async fn live_describe_and_count_agree_on_a_real_sheet() {
+async fn live_an_agent_session_agrees_and_stays_inside_the_read_quota() {
+    const GROUP_BYS: usize = 2;
     let sheet_id = std::env::var("PEEK_LIVE_SHEET").expect("set PEEK_LIVE_SHEET to a sheet id");
-    let home = Home::resolve().unwrap();
-    let key = crate::auth::load(&crate::auth::key_path(&home)).unwrap();
-    let human = Peek::connect(home, key, Human::for_test()).unwrap();
-    let live = sheet(&sheet_id);
+    let key = crate::auth::load(&crate::auth::key_path(&Home::resolve().unwrap())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let registry = format!("[[sheet]]\nalias = \"live\"\nid = \"{sheet_id}\"\nagent = \"read\"\n");
+    let agent = Peek::connect(write_config(dir.path(), &registry), key, Agent).unwrap();
+    let live = sheet("live");
     let origin = tokio::time::Instant::now();
     let mut seen = 0;
     let mut cost = |label: &str| {
-        let sent = human.sent();
+        let sent = agent.sent();
         print_cost(label, &sent[seen..], origin);
+        let step = sent.len() - seen;
         seen = sent.len();
+        step
     };
-    let book = human.describe(&live).await.unwrap();
-    cost("describe");
-    eprintln!("\"{}\": {} tabs", book.title, book.tabs.len());
+    let spaced = || tokio::time::sleep(std::time::Duration::from_millis(500));
+
+    let book = agent.describe(&live).await.unwrap();
+    assert!(cost("list_tabs: describe") <= 5);
+    agent.describe(&live).await.unwrap();
+    assert_eq!(cost("get_headers: describe again"), 0);
+    eprintln!("{} tabs", book.tabs.len());
     for tab in &book.tabs {
-        let names: Vec<_> = tab.columns.iter().map(|c| c.name.as_str()).collect();
+        let columns: Vec<String> = tab
+            .columns
+            .iter()
+            .map(|c| match c.access {
+                ColumnAccess::Open(kind) => format!("{} {}", c.name, kind.as_str()),
+                _ => format!("{} blocked", c.name),
+            })
+            .collect();
         eprintln!(
-            "  {}: {:?}, grid {}x{}, columns {names:?}",
+            "  {}: {:?}, grid {}x{}, columns {columns:?}",
             tab.title, tab.data_rows, tab.grid.rows, tab.grid.cols
         );
-        let count = |group_by: Vec<ColumnName>| Query {
+        let on_tab = |shape: Shape| Query {
             tab: tab.title.clone(),
             filters: vec![],
-            shape: Shape::Count { group_by },
+            shape,
         };
-        let bare = human.query(&live, count(vec![])).await;
-        cost("bare count");
+        let count = |group_by: &[&ColumnName]| {
+            on_tab(Shape::Count {
+                group_by: group_by.iter().map(|&c| c.clone()).collect(),
+            })
+        };
+        let bare = agent.query(&live, count(&[])).await;
+        assert!(cost("bare count") <= 1, "describe left at most a probe");
         let Ok(QueryResult::Count(bare)) = bare else {
             panic!("a bare count of {}", tab.title)
         };
+        eprintln!("    {} rows", bare.total);
         if let RowCount::Exact(n) = tab.data_rows {
             assert_eq!(bare.total, n, "{}: count() matches describe", tab.title);
         }
-        for column in &tab.columns {
-            let grouped = human.query(&live, count(vec![column.name.clone()])).await;
-            cost(&format!("count by {}", column.name));
-            match grouped {
-                Ok(QueryResult::Count(grouped)) => assert_eq!(
-                    grouped.total, bare.total,
-                    "{}: grouping by {} keeps every row",
-                    tab.title, column.name
-                ),
-                Err(Error::TooManyGroups { .. }) => {}
-                other => panic!("{}: {other:?}", column.name),
+
+        let open: Vec<&ColumnInfo> = tab
+            .columns
+            .iter()
+            .filter(|c| matches!(c.access, ColumnAccess::Open(_)))
+            .collect();
+        let repeat_of = |c: &ColumnInfo| {
+            let base = c
+                .name
+                .as_str()
+                .strip_suffix(&format!(" ({})", c.col.letters()))?;
+            open.iter().find(|o| o.name.as_str() == base).copied()
+        };
+        let mut group_bys: Vec<&ColumnInfo> = open.iter().take(GROUP_BYS).copied().collect();
+        for c in &open {
+            if let Some(first) = repeat_of(c) {
+                group_bys.extend([first, c]);
             }
         }
+        group_bys.dedup_by_key(|c| c.col);
+        for column in &group_bys {
+            spaced().await;
+            let grouped = agent.query(&live, count(&[&column.name])).await;
+            let label = format!("count by {} ({})", column.name, column.col.letters());
+            assert_eq!(cost(&label), 1, "one load per new column");
+            match grouped {
+                Ok(QueryResult::Count(grouped)) => {
+                    eprintln!("    {} groups", grouped.groups.len());
+                    assert_eq!(grouped.total, bare.total, "{label} keeps every row");
+                }
+                Err(Error::TooManyGroups { groups, .. }) => eprintln!("    {groups} groups"),
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+        let Some(first) = group_bys.first() else {
+            continue;
+        };
+        spaced().await;
+        agent.query(&live, count(&[&first.name])).await.ok();
+        assert_eq!(cost(&format!("count by {} again", first.name)), 0);
+        let page = agent
+            .query(
+                &live,
+                on_tab(select(&[first.name.as_str()], Limit::new(5), None)),
+            )
+            .await;
+        assert_eq!(cost(&format!("read_columns {} limit 5", first.name)), 0);
+        let QueryResult::Rows(page) = page.unwrap() else {
+            panic!("a rows query answers with rows")
+        };
+        let rows: Vec<u32> = page.rows.iter().map(|r| r.row.number()).collect();
+        eprintln!("    {} matched, sheet rows {rows:?}", page.matched);
     }
+    let sent = agent.sent();
+    let refused = sent.iter().filter(|s| s.status != Some(200)).count();
+    eprintln!(
+        "session: {} Google requests, {refused} refused, in {:.1?}",
+        sent.len(),
+        origin.elapsed()
+    );
+    assert_eq!(refused, 0);
 }
 
 /// One step's Google requests: how many, how many were refused, the bytes received, and, when
