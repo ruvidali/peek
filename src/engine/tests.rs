@@ -481,6 +481,47 @@ async fn describe_counts_at_least_when_the_scan_budget_runs_out() {
     assert_eq!(counts, [RowCount::Exact(5_000), RowCount::AtLeast(5_000)]);
 }
 
+/// The live sheet heads two columns "type". The second is `type (C)` in describe, in a query,
+/// and in its answer.
+#[tokio::test]
+async fn a_repeated_header_is_reachable_by_its_column_letter() {
+    let f = Fixture::new();
+    let t = |s: &str| Cell::from(s);
+    let tab = rows(&[
+        &[t("type"), t("Amount"), t("type")],
+        &[t("Monthly"), Cell::Number(5.0), t("Card")],
+        &[t("Weekly"), Cell::Number(7.0), t("Card")],
+    ]);
+    let book = Arc::new(Book::new().with_tab(&id(ID), "Accounts", tab));
+    let agent = Peek::with_memory(Home::at(f.dir.path()), book, Agent);
+    let described = agent.describe(&sheet("accounts")).await.unwrap();
+    let names: Vec<_> = described.tabs[0]
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.col))
+        .collect();
+    assert_eq!(
+        names,
+        [("type", Col(0)), ("Amount", Col(1)), ("type (C)", Col(2))]
+    );
+    let by_second = on_accounts(
+        vec![],
+        Shape::Count {
+            group_by: vec![ColumnName::new("type (c)")],
+        },
+    );
+    let Ok(QueryResult::Count(counts)) = agent.query(&sheet("accounts"), by_second).await else {
+        panic!("a count by the second type column")
+    };
+    assert_eq!(
+        counts.groups,
+        [Group {
+            key: vec![(ColumnName::new("type (C)"), t("Card"))],
+            count: 2
+        }]
+    );
+}
+
 /// Describe's count of a tab longer than its scan is a lower bound, so a count after it probes
 /// only the rows below the scan.
 #[tokio::test]

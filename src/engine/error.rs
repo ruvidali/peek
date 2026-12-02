@@ -103,6 +103,8 @@ const NOTHING_REGISTERED: &str = "Nothing is registered yet; run `peek sheet add
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hint {
     pub closest: Option<String>,
+    /// Other candidates to suggest with `closest`, such as `type (K)` under the same header.
+    pub also: Vec<String>,
     pub all: Vec<String>,
 }
 
@@ -117,25 +119,32 @@ impl Hint {
             .min_by_key(|(distance, _)| *distance)
             .filter(|(distance, _)| *distance <= budget.max(1))
             .map(|(_, c)| c.clone());
-        Hint { closest, all }
+        Hint {
+            closest,
+            also: Vec::new(),
+            all,
+        }
+    }
+
+    /// ` Did you mean "type" or "type (K)"?`
+    fn did_you_mean(&self) -> Option<String> {
+        let closest = self.closest.iter().chain(&self.also);
+        let names: Vec<String> = closest.map(|c| quoted(c)).collect();
+        (!names.is_empty()).then(|| format!(" Did you mean {}?", names.join(" or ")))
     }
 
     fn closest_or_all(&self, label: &str, when_empty: &str) -> String {
-        match &self.closest {
-            Some(c) => format!(" Did you mean {}?", quoted(c)),
+        match self.did_you_mean() {
+            Some(suggestion) => suggestion,
             None if self.all.is_empty() => format!(" {when_empty}"),
             None => format!(" {label}: {}", self.quoted_all()),
         }
     }
 
     fn closest_and_all(&self, label: &str) -> String {
-        let closest = self
-            .closest
-            .as_ref()
-            .map(|c| format!(" Did you mean {}?", quoted(c)));
         format!(
             "{} {label}: {}",
-            closest.unwrap_or_default(),
+            self.did_you_mean().unwrap_or_default(),
             self.quoted_all()
         )
     }

@@ -30,7 +30,10 @@ impl BlockReason {
 
 #[derive(Clone, Debug)]
 pub struct GatedColumn {
+    /// Unique in the tab: a repeated header is named with its column letter, as `type (K)`.
     pub name: ColumnName,
+    /// The header cell as written, which the contact patterns read.
+    header: ColumnName,
     pub col: Col,
     pub blocked: Option<BlockReason>,
 }
@@ -68,7 +71,7 @@ enum Rule {
 /// An agent's gate with the header and config rules applied and the email sniff still to run.
 /// Only `sniff` makes a `ColumnGate` of it, so no column resolves before it has been sniffed.
 pub struct Unsniffed {
-    columns: Vec<(ColumnName, Col, Rule)>,
+    columns: Vec<(GatedColumn, Rule)>,
 }
 
 impl Unsniffed {
@@ -76,8 +79,8 @@ impl Unsniffed {
     pub fn to_sniff(&self) -> impl Iterator<Item = Col> + '_ {
         self.columns
             .iter()
-            .filter(|(_, _, rule)| matches!(rule, Rule::Sniff))
-            .map(|&(_, col, _)| col)
+            .filter(|(_, rule)| matches!(rule, Rule::Sniff))
+            .map(|(column, _)| column.col)
     }
 
     /// `sample` holds the first data rows of at least the `to_sniff` columns.
@@ -85,16 +88,16 @@ impl Unsniffed {
         let columns = self
             .columns
             .into_iter()
-            .map(|(name, col, rule)| {
+            .map(|(column, rule)| {
                 let blocked = match rule {
                     Rule::Blocked(reason) => Some(reason),
                     Rule::Allowed => None,
                     Rule::Sniff => sample
-                        .get(&col)
+                        .get(&column.col)
                         .is_some_and(|cells| has_email_values(cells))
                         .then_some(BlockReason::EmailValues),
                 };
-                GatedColumn { name, col, blocked }
+                GatedColumn { blocked, ..column }
             })
             .collect();
         ColumnGate { columns }
@@ -102,8 +105,9 @@ impl Unsniffed {
 }
 
 impl ColumnGate {
-    /// `sheet` is the registry entry, whose column lists override the built-in rules. An
-    /// unregistered sheet has none.
+    /// `sheet` is the registry entry, whose column lists override the built-in rules. A list
+    /// may name a column by its header, which covers every repeat, or by its name in the tab.
+    /// An unregistered sheet has no lists.
     pub fn for_agent(header: &[Cell], sheet: Option<&SheetEntry>) -> Unsniffed {
         let lists = |pick: fn(&SheetEntry) -> &[ColumnName]| sheet.map_or(&[][..], pick);
         let (blocked, unblocked) = (
@@ -111,38 +115,51 @@ impl ColumnGate {
             lists(|s| &s.unblocked_columns),
         );
         let columns = named(header)
-            .map(|(name, col)| {
-                let listed = |list: &[ColumnName]| list.iter().any(|n| n.matches(name.as_str()));
+            .into_iter()
+            .map(|column| {
+                let listed = |list: &[ColumnName]| {
+                    list.iter().any(|n| {
+                        n.matches(column.name.as_str()) || n.matches(column.header.as_str())
+                    })
+                };
                 let rule = if listed(blocked) {
                     Rule::Blocked(BlockReason::Configured)
                 } else if listed(unblocked) {
                     Rule::Allowed
-                } else if is_contact_header(name.as_str()) {
+                } else if is_contact_header(column.header.as_str()) {
                     Rule::Blocked(BlockReason::ContactHeader)
                 } else {
                     Rule::Sniff
                 };
-                (name, col, rule)
+                (column, rule)
             })
             .collect();
         Unsniffed { columns }
     }
 
     pub fn for_human(header: &[Cell]) -> Self {
-        let columns = named(header)
-            .map(|(name, col)| GatedColumn {
-                name,
-                col,
-                blocked: None,
-            })
-            .collect();
-        ColumnGate { columns }
+        ColumnGate {
+            columns: named(header),
+        }
     }
 
-    /// The leftmost column with this header, compared case-insensitively.
+    /// The column with this name, compared case-insensitively. A miss suggests the closest
+    /// name, and with it every other column under the same header.
     pub fn resolve(&self, name: &ColumnName) -> Result<AllowedColumn, Error> {
         let Some(column) = self.columns.iter().find(|c| c.name.matches(name.as_str())) else {
-            let hint = Hint::new(name.as_str(), self.columns.iter().map(|c| c.name.as_str()));
+            let mut hint = Hint::new(name.as_str(), self.columns.iter().map(|c| c.name.as_str()));
+            let closest = self
+                .columns
+                .iter()
+                .find(|c| hint.closest.as_deref() == Some(c.name.as_str()));
+            if let Some(closest) = closest {
+                hint.also = self
+                    .columns
+                    .iter()
+                    .filter(|c| c.col != closest.col && c.header.matches(closest.header.as_str()))
+                    .map(|c| c.name.to_string())
+                    .collect();
+            }
             return Err(Error::ColumnNotFound {
                 column: name.clone(),
                 hint,
@@ -175,12 +192,29 @@ impl ColumnGate {
     }
 }
 
-/// Blank headers name nothing, so their columns are left out.
-fn named(header: &[Cell]) -> impl Iterator<Item = (ColumnName, Col)> + '_ {
-    header
-        .iter()
-        .zip(0..)
-        .filter_map(|(cell, i)| Some((ColumnName::from_header(cell)?, Col(i))))
+/// Blank headers name nothing, so their columns are left out. A header that repeats an earlier
+/// one, compared case-insensitively, is named with its column letter, so every column is
+/// reachable by a name of its own.
+fn named(header: &[Cell]) -> Vec<GatedColumn> {
+    let mut columns: Vec<GatedColumn> = Vec::new();
+    for (cell, i) in header.iter().zip(0..) {
+        let Some(header) = ColumnName::from_header(cell) else {
+            continue;
+        };
+        let col = Col(i);
+        let name = if columns.iter().any(|c| c.header.matches(header.as_str())) {
+            ColumnName::new(format!("{header} ({})", col.letters()))
+        } else {
+            header.clone()
+        };
+        columns.push(GatedColumn {
+            name,
+            header,
+            col,
+            blocked: None,
+        });
+    }
+    columns
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +510,35 @@ mod tests {
         ));
         let allowed: Vec<_> = gate.allowed().map(|c| c.col()).collect();
         assert_eq!(allowed, [Col(0), Col(3), Col(4)]);
+    }
+
+    /// Each repeat of a header is named with its column letter, config rules may name either
+    /// form, and a miss suggests every column the closest header names.
+    #[test]
+    fn a_repeated_header_is_named_with_its_column_letter() {
+        let rules = sheet(&["type (C)"], &[]);
+        let gate = agent_gate(&["Type", "Status", "type", "Type"], &[], &rules);
+        let names: Vec<_> = gate.columns().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Type", "Status", "type (C)", "Type (D)"]);
+        let col = |typed: &str| gate.resolve(&ColumnName::new(typed)).map(|c| c.col());
+        assert_eq!(col("type").unwrap(), Col(0));
+        assert_eq!(col(" TYPE (d) ").unwrap(), Col(3));
+        assert!(matches!(
+            col("type (C)"),
+            Err(Error::ColumnBlocked {
+                reason: BlockReason::Configured,
+                ..
+            })
+        ));
+        assert_eq!(
+            col("type.1").unwrap_err().to_string(),
+            "column not found: \"type.1\". Did you mean \"Type\" or \"type (C)\" or \"Type (D)\"?"
+        );
+        let both = agent_gate(&["Type", "type"], &[], &sheet(&["TYPE"], &[]));
+        assert!(
+            both.columns().iter().all(|c| c.blocked.is_some()),
+            "a rule naming the header covers every repeat"
+        );
     }
 
     #[test]
