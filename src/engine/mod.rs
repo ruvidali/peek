@@ -608,6 +608,14 @@ impl Peek<Human> {
     /// second call finds `after` in place and writes nothing. Sheets has no conditional write,
     /// so an edit landing between this re-read and the write is still overwritten.
     pub async fn apply(&self, proposal: &Proposal) -> Result<ApplyOutcome, Error> {
+        let outcome = self.compare_and_set(proposal).await;
+        // Stale means the tab changed too, and a write that failed may still have landed, so
+        // every outcome, an error included, drops what was cached for the sheet.
+        self.cache.drop_sheet(proposal.spreadsheet());
+        outcome
+    }
+
+    async fn compare_and_set(&self, proposal: &Proposal) -> Result<ApplyOutcome, Error> {
         let id = proposal.spreadsheet();
         let tabs = self.sheets.meta(id).await?.tabs;
         let wanted = &proposal.target().tab;
@@ -655,8 +663,6 @@ impl Peek<Human> {
                 ApplyOutcome::Applied { cells }
             }
         };
-        // Stale means the tab changed too, so every outcome drops what was cached for the sheet.
-        self.cache.drop_sheet(id);
         Ok(outcome)
     }
 }

@@ -849,6 +849,27 @@ async fn agent_reads_are_audited_by_name_and_count_never_by_value() {
     assert_eq!(audit_lines(&f).len(), 2, "human reads are not logged");
 }
 
+/// A write that fails, as one that times out, may still have landed, so a failed apply drops
+/// what was cached for the sheet as every other outcome does.
+#[tokio::test]
+async fn a_failed_apply_drops_the_sheets_cache() {
+    let f = Fixture::new();
+    let human = f.human();
+    let types = || on_accounts(vec![], select(&["Type"], Limit::default(), None));
+    page(human.query(&sheet("accounts"), types()).await);
+    let edit = Edit::Update {
+        tab: TabTitle::new("Accounts"),
+        at: at("A2"),
+        values: cells(&[&[Cell::from("Retail")]]),
+    };
+    let p = human.propose(&sheet("accounts"), edit).await.unwrap();
+    std::fs::create_dir(f.dir.path().join("audit.jsonl")).unwrap();
+    human.apply(&p).await.unwrap_err();
+    let loads = column_loads(&f.book);
+    page(human.query(&sheet("accounts"), types()).await);
+    assert_eq!(column_loads(&f.book), loads + 1, "the load was read again");
+}
+
 #[tokio::test]
 async fn a_write_whose_audit_line_fails_is_never_sent() {
     let f = Fixture::new();
