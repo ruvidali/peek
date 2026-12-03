@@ -1,10 +1,13 @@
-//! `peek open demo`: the TUI over an in-memory workbook, with no key and no network. Built only
-//! with `--features demo`, so release builds never carry it. Its registry and audit log live in
-//! a throwaway directory, removed on exit, so a demo never touches the real ones.
+//! `peek open demo` and `peek mcp --demo`: the TUI or the MCP server over an in-memory
+//! workbook, with no key and no network. Built only with `--features demo`, so release builds
+//! never carry it. Its registry, ledger, and audit log live in a throwaway directory, removed
+//! on exit, so a demo never touches the real ones.
 
-use crate::config::{Config, ConfigError, Grant, Home, SheetEntry};
-use crate::engine::model::{Alias, Cell, SpreadsheetId};
-use crate::engine::{Book, Human, Peek};
+use crate::config::{Config, Grant, Home, SheetEntry};
+use crate::engine::model::{
+    Alias, Cell, ColumnName, GridSize, Row, SpreadsheetId, SpreadsheetRef, TabTitle,
+};
+use crate::engine::{Agent, AgentEdit, Book, Error, Human, Peek};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,28 +24,74 @@ impl Drop for DemoHome {
     }
 }
 
-/// A `Peek<Human>` over the demo workbook, registered as `demo`.
-pub fn peek(human: Human) -> Result<(Peek<Human>, DemoHome), ConfigError> {
-    let dir = std::env::temp_dir().join(format!("peek-demo-{}", std::process::id()));
-    let cleanup = DemoHome(dir.clone());
-    let home = Home::at(&dir);
-    let id = SpreadsheetId::parse(ID).expect("a literal spreadsheet id");
-    let mut config = Config::default();
-    config.add(SheetEntry::new(
-        Alias::parse(ALIAS).expect("a literal alias"),
-        id.clone(),
-        Grant::Read,
-    ))?;
-    config.save(&home)?;
+/// A `Peek<Human>` over the demo workbook, registered as `demo`, with two agent proposals
+/// waiting for review. One carries a note that tries to write the clipboard.
+pub async fn human(human: Human) -> Result<(Peek<Human>, DemoHome), Error> {
+    let (home, cleanup) = home()?;
+    let book = Arc::new(workbook());
+    let agent = Peek::with_memory(home.clone(), book.clone(), Agent);
+    let sheet = SpreadsheetRef::parse(ALIAS).expect("a literal alias");
+    let named = |cells: &[(&str, Cell)]| -> Vec<(ColumnName, Cell)> {
+        cells
+            .iter()
+            .map(|(name, cell)| (ColumnName::new(*name), cell.clone()))
+            .collect()
+    };
+    let close = AgentEdit::Update {
+        tab: TabTitle::new("Accounts"),
+        row: Row(2),
+        rows: vec![named(&[("Status", Cell::from("Closed"))])],
+    };
+    let paid = "Customer paid in full\u{1b}]52;c;ZXZpbA==\u{7}";
+    let open = AgentEdit::Append {
+        tab: TabTitle::new("Accounts"),
+        rows: vec![named(&[
+            ("Type", Cell::from("Retail")),
+            ("Balance", Cell::Number(250.0)),
+            ("Status", Cell::from("Open")),
+        ])],
+    };
+    for (edit, note) in [(close, paid), (open, "New account from the intake form")] {
+        let client = Some("demo-agent".to_owned());
+        agent
+            .propose(&sheet, edit, Some(note.to_owned()), client)
+            .await?;
+    }
+    Ok((Peek::with_memory(home, book, human), cleanup))
+}
+
+/// A `Peek<Agent>` over the demo workbook, which agents may propose edits to.
+pub fn agent() -> Result<(Peek<Agent>, DemoHome), Error> {
+    let (home, cleanup) = home()?;
     Ok((
-        Peek::with_memory(home, Arc::new(workbook(&id)), human),
+        Peek::with_memory(home, Arc::new(workbook()), Agent),
         cleanup,
     ))
 }
 
-/// Accounts: 1,204 rows over two pages, an Email column agents cannot see, and dates in
-/// Opened. Notes: one cell that tries to write the clipboard and clear the screen.
-fn workbook(id: &SpreadsheetId) -> Book {
+fn home() -> Result<(Home, DemoHome), Error> {
+    let dir = std::env::temp_dir().join(format!("peek-demo-{}", std::process::id()));
+    let cleanup = DemoHome(dir.clone());
+    let home = Home::at(&dir);
+    let mut config = Config::default();
+    config.add(SheetEntry::new(
+        Alias::parse(ALIAS).expect("a literal alias"),
+        id(),
+        Grant::Propose,
+    ))?;
+    config.save(&home)?;
+    Ok((home, cleanup))
+}
+
+fn id() -> SpreadsheetId {
+    SpreadsheetId::parse(ID).expect("a literal spreadsheet id")
+}
+
+/// Accounts: 1,204 rows over two pages, an Email column agents cannot see, dates in Opened,
+/// and empty rows below the data for appends. Notes: one cell that tries to write the
+/// clipboard and clear the screen.
+fn workbook() -> Book {
+    let id = &id();
     let t = Cell::from;
     let types = ["Litigation", "Retail", "Commercial"];
     let statuses = ["Open", "Closed", "Pending"];
@@ -73,7 +122,15 @@ fn workbook(id: &SpreadsheetId) -> Book {
         ],
     ];
     Book::new()
-        .with_tab(id, "Accounts", accounts)
+        .with_grid(
+            id,
+            "Accounts",
+            accounts,
+            GridSize {
+                rows: 1 + ACCOUNTS + 100,
+                cols: 26,
+            },
+        )
         .with_date_columns(id, "Accounts", &[4])
         .with_tab(id, "Notes", notes)
 }

@@ -42,6 +42,11 @@ impl Home {
         self.state.join("audit.jsonl")
     }
 
+    /// Where agents' proposals wait for a human. `engine::ledger` owns what is inside.
+    pub fn proposals_dir(&self) -> PathBuf {
+        self.state.join("proposals")
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -51,13 +56,25 @@ impl Home {
     }
 }
 
-/// What agents may do with one spreadsheet. Agents never write, whatever the grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// What agents may do with one spreadsheet, each level including the one before. Agents never
+/// write, whatever the grant: at `propose` they may ask, and a human approves or rejects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Grant {
     /// Invisible to agents: not listed, and every call fails as if unregistered.
     None,
     Read,
+    Propose,
+}
+
+impl Grant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Grant::None => "none",
+            Grant::Read => "read",
+            Grant::Propose => "propose",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -293,9 +310,16 @@ pub mod tests {
             alias = "private"
             id = "https://docs.google.com/spreadsheets/d/{ID}x/edit"
             agent = "none"
+
+            [[sheet]]
+            alias = "intake"
+            id = "{ID}y"
+            agent = "propose"
             "#
         ))
         .unwrap();
+        let intake = config.by_alias(&Alias::parse("intake").unwrap()).unwrap();
+        assert_eq!(intake.agent, Grant::Propose);
         let accounts = config.by_alias(&Alias::parse("accounts").unwrap()).unwrap();
         assert_eq!(accounts.agent, Grant::Read);
         assert_eq!(accounts.blocked_columns, [ColumnName::new("Name")]);

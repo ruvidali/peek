@@ -1,10 +1,13 @@
 //! Draws `App`. Sheet text reaches a span only as `SafeText`, so no cell can move the cursor,
 //! write the clipboard (OSC 52), open a link, or reorder the text around it.
 
-use super::app::{self, App, Banner, Book, Input, Modal, Picker, Screen, TabState, Typed};
+use super::app::{
+    self, App, Banner, Book, Input, Modal, Picker, ReviewPane, Screen, TabState, Typed,
+};
 use crate::engine::model::{Cell, ColumnKind, WriteMode};
-use crate::engine::{ColumnAccess, Proposal, TabSummary};
-use crate::text::{SafeText, grouped, quoted};
+use crate::engine::{ColumnAccess, Proposal, Review, TabSummary};
+use crate::review;
+use crate::text::{SafeText, grouped, literal};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -20,17 +23,21 @@ const DIFF_LINES: usize = 12;
 pub fn render(frame: &mut Frame, app: &App) {
     let [body, footer] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+    let pending = app.pending.len();
     match &app.screen {
-        Screen::Picker(picker) => draw_picker(frame, body, picker),
-        Screen::Book(book) => draw_book(frame, body, book),
+        Screen::Picker(picker) => draw_picker(frame, body, picker, pending),
+        Screen::Book(book) => draw_book(frame, body, book, pending),
     }
     frame.render_widget(footer_line(app, footer.width), footer);
+    if let Some(pane) = &app.review {
+        draw_review(frame, body, &app.pending, pane);
+    }
     if app.help {
         draw_box(frame, body, " Keys ", help_lines(&app.screen));
     }
 }
 
-fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
+fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker, pending: usize) {
     let mut lines = vec![
         Line::styled(
             " peek · open a spreadsheet",
@@ -71,10 +78,25 @@ fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker) {
         lines.push(Line::raw(""));
         lines.push(Line::raw(" Opening…"));
     }
+    if pending > 0 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(" {}. Press p to review.", awaiting(pending)),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_book(frame: &mut Frame, area: Rect, book: &Book) {
+/// `2 proposals from agents await review`.
+fn awaiting(pending: usize) -> String {
+    match pending {
+        1 => "1 proposal from an agent awaits review".to_owned(),
+        n => format!("{n} proposals from agents await review"),
+    }
+}
+
+fn draw_book(frame: &mut Frame, area: Rect, book: &Book, pending: usize) {
     let [strip, letters, header, grid, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -125,7 +147,7 @@ fn draw_book(frame: &mut Frame, area: Rect, book: &Book) {
     frame.render_widget(Paragraph::new(lines), grid);
     frame.render_widget(
         Line::styled(
-            status_text(tab, state),
+            status_text(tab, state, pending),
             Style::new().add_modifier(Modifier::REVERSED),
         ),
         status,
@@ -211,7 +233,7 @@ fn grid_line<'a>(
     Line::from(spans)
 }
 
-fn status_text(tab: &TabSummary, state: &TabState) -> String {
+fn status_text(tab: &TabSummary, state: &TabState, pending: usize) -> String {
     let (rows, at_least) = state.rows_label(tab);
     let columns = tab.columns.len();
     let mut text = format!(
@@ -224,6 +246,11 @@ fn status_text(tab: &TabSummary, state: &TabState) -> String {
         grouped(tab.grid.cols),
         if columns == 1 { "" } else { "s" },
     );
+    match pending {
+        0 => {}
+        1 => text.push_str(" · 1 proposal to review (p)"),
+        n => text.push_str(&format!(" · {n} proposals to review (p)")),
+    }
     let hidden: Vec<String> = tab
         .columns
         .iter()
@@ -247,19 +274,28 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
         ),
         Some(Banner::Info(i)) => (SafeText::new(i).to_string(), Style::new()),
         None => (
-            hints(&app.screen).to_owned(),
+            hints(app).to_owned(),
             Style::new().add_modifier(Modifier::DIM),
         ),
     };
     Line::styled(fit(&format!(" {text}"), usize::from(width), false), style)
 }
 
-fn hints(screen: &Screen) -> &'static str {
-    match screen {
+fn hints(app: &App) -> &'static str {
+    if app.review.is_some() {
+        return "y approve and write · n reject · Tab next · j k scroll · Esc close";
+    }
+    match &app.screen {
+        Screen::Picker(_) if !app.pending.is_empty() => {
+            "↑↓ choose · Enter open · p review proposals · ? help · q quit"
+        }
         Screen::Picker(_) => {
             "↑↓ choose · Enter open · type or paste a URL, id, or alias · ? help · q quit"
         }
         Screen::Book(book) => match &book.modal {
+            None if !app.pending.is_empty() => {
+                "←↓↑→ move · e edit · a append · [ ] tab · p proposals · r reload · ? help · q quit"
+            }
             None => "←↓↑→ move · e edit · a append · [ ] tab · r reload · ? help · q quit",
             Some(Modal::Edit { .. }) => "Enter review · Ctrl-T text · Esc cancel",
             Some(Modal::Append { .. }) => {
@@ -278,6 +314,7 @@ fn help_lines(screen: &Screen) -> Vec<Line<'static>> {
             ("↑ ↓", "choose a registered spreadsheet"),
             ("Enter", "open it, or the URL, id, or alias typed"),
             ("Esc", "clear what was typed, or quit"),
+            ("p", "review the edits agents proposed"),
             ("q", "quit (when nothing is typed)"),
         ],
         Screen::Book(_) => &[
@@ -290,6 +327,7 @@ fn help_lines(screen: &Screen) -> Vec<Line<'static>> {
             ("Ctrl-T", "while editing, write the text as typed"),
             ("a", "append a row below the data"),
             ("y n", "write or cancel a reviewed change"),
+            ("p", "review the edits agents proposed"),
             ("r", "reload the workbook"),
             ("q", "quit"),
         ],
@@ -418,6 +456,41 @@ fn draw_modal(frame: &mut Frame, area: Rect, tab: &TabSummary, state: &TabState,
     draw_box(frame, area, &heading, lines);
 }
 
+/// One pending proposal, as `peek review` prints it, scrolled to `pane.scroll`.
+fn draw_review(frame: &mut Frame, area: Rect, pending: &[Review], pane: &ReviewPane) {
+    let Some(review) = pending.get(pane.selected) else {
+        return;
+    };
+    let all = review::describe(review);
+    let room = usize::from(area.height).saturating_sub(2).max(1);
+    let scroll = pane.scroll.min(all.len().saturating_sub(1));
+    let mut lines: Vec<Line> = all
+        .iter()
+        .skip(scroll)
+        .take(room)
+        .map(|l| Line::raw(l.clone()))
+        .collect();
+    let below = all.len().saturating_sub(scroll + room);
+    if below > 0 {
+        lines.pop();
+        lines.push(Line::styled(
+            format!("  ↓ {} more lines (j)", below + 1),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
+    }
+    let title = if pane.busy {
+        " Writing… ".to_owned()
+    } else {
+        format!(
+            " Proposal {} of {} · {} ",
+            pane.selected + 1,
+            pending.len(),
+            review::sheet(review)
+        )
+    };
+    draw_box(frame, area, &title, lines);
+}
+
 fn confirm_lines(proposal: &Proposal) -> Vec<Line<'static>> {
     let formula = proposal.mode() == WriteMode::UserEntered;
     let diff = proposal.diff();
@@ -459,17 +532,6 @@ fn meaning(input: &Input) -> String {
         Ok(Typed::Value(Cell::Bool(_))) => "TRUE or FALSE".to_owned(),
         Ok(Typed::Formula(_)) => "a formula, which Sheets evaluates".to_owned(),
         Err(e) => SafeText::new(&e.to_string()).to_string(),
-    }
-}
-
-/// A value in a diff, with text quoted so `5` and `"5"` read differently.
-fn literal(cell: &Cell, formula: bool) -> String {
-    match cell {
-        Cell::Empty => "(empty)".to_owned(),
-        Cell::Text(text) if formula => SafeText::new(text).to_string(),
-        Cell::Text(text) => quoted(text),
-        Cell::Number(n) => n.to_string(),
-        Cell::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
     }
 }
 

@@ -7,6 +7,7 @@ mod demo;
 mod engine;
 mod mcp;
 mod net;
+mod review;
 mod text;
 mod tui;
 

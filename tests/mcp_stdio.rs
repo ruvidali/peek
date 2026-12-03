@@ -65,7 +65,7 @@ fn stdout_carries_only_json_rpc_replies() {
     );
     assert_eq!(
         replies[2]["result"]["structuredContent"]["spreadsheets"],
-        json!([{"alias": "accounts", "id": ID}])
+        json!([{"alias": "accounts", "id": ID, "agent": "read"}])
     );
 }
 
@@ -100,6 +100,114 @@ fn without_a_key_every_tool_call_names_the_setup_step() {
             "{reply}"
         );
     }
+}
+
+/// An MCP host runs peek with no terminal, so the commands that approve an agent's proposal or
+/// change what agents may do refuse to start there, and print nothing on stdout.
+#[test]
+fn commands_that_approve_or_grant_refuse_without_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    for args in [&["review"][..], &["sheet", "grant", "accounts", "propose"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_peek"))
+            .args(args)
+            .env("PEEK_HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("interactive terminal"),
+            "{args:?}: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// An agent proposes an edit over stdio, then asks what became of it, against the demo
+/// workbook so no key or network is needed. The proposal waits for a human, so the second
+/// call reads it back as awaiting_human, and every stdout line is a JSON-RPC reply.
+/// `cargo test --features demo`
+#[cfg(feature = "demo")]
+#[test]
+fn an_agent_proposes_over_stdio_and_reads_back_the_proposal() {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_peek"))
+        .args(["mcp", "--demo"])
+        .env_remove("PEEK_CREDENTIALS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |request: Value| -> Value {
+        writeln!(stdin, "{request}").unwrap();
+        if request.get("id").is_none() {
+            return Value::Null;
+        }
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+    let [initialize, initialized, list] = handshake_then(&[])
+        .try_into()
+        .expect("three handshake messages");
+    ask(initialize);
+    ask(initialized);
+    let tools = ask(list);
+    let mut names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "count",
+            "get_headers",
+            "get_proposal",
+            "list_spreadsheets",
+            "list_tabs",
+            "propose_edit",
+            "read_columns"
+        ]
+    );
+    let call = |id: u32, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}})
+    };
+    let proposed = ask(call(
+        3,
+        "propose_edit",
+        json!({
+            "spreadsheet": "demo",
+            "tab": "Accounts",
+            "edit": {"kind": "update", "row": 3, "rows": [{"Status": "Closed"}]},
+            "note": "Paid in full",
+        }),
+    ));
+    let proposed = &proposed["result"]["structuredContent"];
+    assert_eq!(proposed["status"], "awaiting_human", "{proposed}");
+    assert_eq!(
+        proposed["diff"],
+        json!([{"cell": "C3", "column": "Status", "before": "Open", "after": "Closed"}])
+    );
+    let change = proposed["change_id"].clone();
+    let tracked = ask(call(4, "get_proposal", json!({"change_id": change})));
+    let tracked = &tracked["result"]["structuredContent"];
+    assert_eq!(tracked["change_id"], change);
+    assert_eq!(tracked["status"], "awaiting_human");
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "", "nothing but replies on stdout");
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }
 
 /// `initialize`, then `tools/list`, then one `tools/call` per entry of `calls`, numbered from 1.

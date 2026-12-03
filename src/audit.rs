@@ -1,6 +1,7 @@
-//! One JSON line per agent read, human write, and registry change, appended to `audit.jsonl`
-//! in peek's state directory. Lines name sheets, tabs, columns, and counts, never cell values,
-//! so the log never becomes a second copy of the data. Each line is one `write(2)` to a file
+//! One JSON line per agent read or proposal, human write or review, and registry change,
+//! appended to `audit.jsonl` in peek's state directory. Lines name sheets, tabs, columns,
+//! changes, and counts, never cell values or an agent's note, so the log never becomes a second
+//! copy of the data. Each line is one `write(2)` to a file
 //! opened with `O_APPEND`, so concurrent peek processes never interleave inside a line.
 
 use serde::Serialize;
@@ -42,10 +43,39 @@ pub enum Event<'a> {
         cells: usize,
         formula: bool,
     },
+    /// An agent's proposal, saved for a human to review. Nothing is written to the sheet.
+    Propose {
+        sheet: &'a str,
+        range: &'a str,
+        change: &'a str,
+        cells: usize,
+    },
+    /// An agent asked what became of its proposal.
+    Track {
+        sheet: &'a str,
+        change: &'a str,
+        status: &'a str,
+    },
+    /// A human approved or rejected an agent's proposal.
+    Decide {
+        sheet: &'a str,
+        change: &'a str,
+        verdict: &'a str,
+    },
+    /// What applying an approved proposal found.
+    Outcome {
+        sheet: &'a str,
+        change: &'a str,
+        status: &'a str,
+    },
     Registry {
         action: &'a str,
         alias: &'a str,
         column: Option<&'a str>,
+    },
+    Grant {
+        alias: &'a str,
+        agent: &'a str,
     },
 }
 

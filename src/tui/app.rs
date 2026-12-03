@@ -7,9 +7,10 @@ use crate::engine::model::{
     TabTitle,
 };
 use crate::engine::{
-    ApplyOutcome, ColumnAccess, Cursor, Edit, Error, Limit, Listed, Proposal, RowValues, RowsPage,
-    TabSummary, Workbook,
+    ApplyOutcome, ChangeId, ColumnAccess, Cursor, Edit, Error, Limit, Listed, Proposal, Review,
+    RowValues, RowsPage, Status, TabSummary, Workbook,
 };
+use crate::review;
 use crate::text::SafeText;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
@@ -31,8 +32,23 @@ pub struct App {
     /// or the next banner.
     pub banner: Option<Banner>,
     pub help: bool,
+    /// Agents' proposals waiting for review, as last read from the ledger.
+    pub pending: Vec<Review>,
+    /// Open over whichever screen is showing.
+    pub review: Option<ReviewPane>,
     pub size: Size,
     pub quit: bool,
+}
+
+/// The pane that shows one pending proposal at a time.
+#[derive(Default)]
+pub struct ReviewPane {
+    /// Index into `App::pending`.
+    pub selected: usize,
+    /// Lines of the selected proposal scrolled past.
+    pub scroll: usize,
+    /// An approval or rejection is in flight.
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,9 +158,18 @@ pub enum Msg {
     },
     Proposed(Result<Proposal, Error>),
     Applied(Result<ApplyOutcome, Error>),
+    /// `open` opens the review pane once the list arrives.
+    Pending {
+        open: bool,
+        result: Result<Vec<Review>, Error>,
+    },
+    Decided {
+        change: ChangeId,
+        result: Result<Status, Error>,
+    },
 }
 
-/// The four engine calls the TUI makes.
+/// The engine calls the TUI makes.
 #[derive(Debug)]
 pub enum Cmd {
     Describe(SpreadsheetRef),
@@ -157,6 +182,11 @@ pub enum Cmd {
     },
     Propose(SpreadsheetRef, Edit),
     Apply(Proposal),
+    Pending {
+        open: bool,
+    },
+    Approve(ChangeId),
+    Reject(ChangeId),
 }
 
 impl App {
@@ -179,14 +209,15 @@ impl App {
             }),
             banner,
             help: false,
+            pending: Vec::new(),
+            review: None,
             size,
             quit: false,
         };
-        let cmds = if open.is_some() {
-            open_picked(&mut app)
-        } else {
-            Vec::new()
-        };
+        let mut cmds = vec![Cmd::Pending { open: false }];
+        if open.is_some() {
+            cmds.extend(open_picked(&mut app));
+        }
         (app, cmds)
     }
 }
@@ -222,6 +253,8 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Cmd> {
             Vec::new()
         }
         Msg::Applied(result) => applied(app, result),
+        Msg::Pending { open, result } => listed(app, open, result),
+        Msg::Decided { change, result } => decided(app, change, result),
     }
 }
 
@@ -248,6 +281,9 @@ fn key_pressed(app: &mut App, key: KeyEvent) -> Vec<Cmd> {
         app.help = false;
         return Vec::new();
     }
+    if app.review.is_some() {
+        return review_key(app, key);
+    }
     match &app.screen {
         Screen::Picker(_) => picker_key(app, key),
         Screen::Book(book) if book.modal.is_some() => modal_key(app, key),
@@ -269,6 +305,7 @@ fn picker_key(app: &mut App, key: KeyEvent) -> Vec<Cmd> {
         KeyCode::Esc => picker.input = Input::default(),
         KeyCode::Char('q') if empty => app.quit = true,
         KeyCode::Char('?') if empty => app.help = true,
+        KeyCode::Char('p') if empty => return vec![Cmd::Pending { open: true }],
         KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
         KeyCode::Down => {
             picker.selected = (picker.selected + 1).min(picker.sheets.len().saturating_sub(1));
@@ -337,7 +374,13 @@ fn book_key(app: &mut App, key: KeyEvent) -> Vec<Cmd> {
             }
             return Vec::new();
         }
-        KeyCode::Char('r') => return vec![Cmd::Describe(book.sheet.clone())],
+        KeyCode::Char('r') => {
+            return vec![
+                Cmd::Describe(book.sheet.clone()),
+                Cmd::Pending { open: false },
+            ];
+        }
+        KeyCode::Char('p') => return vec![Cmd::Pending { open: true }],
         KeyCode::Char('?') => {
             app.help = true;
             return Vec::new();
@@ -403,6 +446,95 @@ fn modal_key(app: &mut App, key: KeyEvent) -> Vec<Cmd> {
         _ => {}
     }
     Vec::new()
+}
+
+fn review_key(app: &mut App, key: KeyEvent) -> Vec<Cmd> {
+    let Some(pane) = &mut app.review else {
+        return Vec::new();
+    };
+    let Some(selected) = app.pending.get(pane.selected) else {
+        app.review = None;
+        return Vec::new();
+    };
+    if pane.busy {
+        return Vec::new();
+    }
+    let count = app.pending.len();
+    let lines = review::describe(selected).len();
+    let change = selected.proposal.id();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.review = None,
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+            (pane.selected, pane.scroll) = ((pane.selected + 1) % count, 0);
+        }
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+            (pane.selected, pane.scroll) = ((pane.selected + count - 1) % count, 0);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            pane.scroll = (pane.scroll + 1).min(lines.saturating_sub(1));
+        }
+        KeyCode::Up | KeyCode::Char('k') => pane.scroll = pane.scroll.saturating_sub(1),
+        KeyCode::Char('y') => {
+            pane.busy = true;
+            return vec![Cmd::Approve(change)];
+        }
+        KeyCode::Char('n') => {
+            pane.busy = true;
+            return vec![Cmd::Reject(change)];
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+/// A fresh read of the ledger. The pane closes once nothing is left to review.
+fn listed(app: &mut App, open: bool, result: Result<Vec<Review>, Error>) -> Vec<Cmd> {
+    match result {
+        Ok(pending) => app.pending = pending,
+        Err(e) => {
+            app.banner = Some(Banner::Error(e.to_string()));
+            return Vec::new();
+        }
+    }
+    if app.pending.is_empty() {
+        app.review = None;
+        if open {
+            app.banner = Some(Banner::Info("No proposals wait for review".to_owned()));
+        }
+        return Vec::new();
+    }
+    if open && app.review.is_none() {
+        app.review = Some(ReviewPane::default());
+    }
+    if let Some(pane) = &mut app.review {
+        pane.selected = pane.selected.min(app.pending.len() - 1);
+    }
+    Vec::new()
+}
+
+/// Says what the decision came to, re-reads the ledger, and reloads the open workbook if the
+/// proposal was for it.
+fn decided(app: &mut App, change: ChangeId, result: Result<Status, Error>) -> Vec<Cmd> {
+    if let Some(pane) = &mut app.review {
+        (pane.busy, pane.scroll) = (false, 0);
+    }
+    let review = app
+        .pending
+        .iter()
+        .find(|r| r.proposal.id() == change)
+        .cloned();
+    app.banner = match (&result, &review) {
+        (Ok(status), Some(review)) => Some(Banner::Info(review::decided(*status, review))),
+        (Err(e), _) => Some(Banner::Error(e.to_string())),
+        (Ok(_), None) => None,
+    };
+    let mut cmds = vec![Cmd::Pending { open: false }];
+    if let (Screen::Book(book), Some(review)) = (&app.screen, review)
+        && book.workbook.id == *review.proposal.spreadsheet()
+    {
+        cmds.push(Cmd::Describe(book.sheet.clone()));
+    }
+    cmds
 }
 
 fn described(app: &mut App, sheet: SpreadsheetRef, result: Result<Workbook, Error>) -> Vec<Cmd> {

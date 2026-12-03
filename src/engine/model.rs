@@ -532,6 +532,8 @@ pub enum ParseError {
     Formula(String),
     #[error("malformed cursor; pass next_cursor back unchanged, or re-run without one")]
     Cursor,
+    #[error("not a change id: {0:?}. Pass the change_id that propose_edit returned")]
+    ChangeId(String),
 }
 
 #[cfg(test)]

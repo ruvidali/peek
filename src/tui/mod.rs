@@ -168,5 +168,17 @@ async fn exec(peek: &Peek<Human>, cmd: Cmd) -> Msg {
         }
         Cmd::Propose(sheet, edit) => Msg::Proposed(peek.propose(&sheet, edit).await),
         Cmd::Apply(proposal) => Msg::Applied(peek.apply(&proposal).await),
+        Cmd::Pending { open } => Msg::Pending {
+            open,
+            result: peek.pending(),
+        },
+        Cmd::Approve(change) => Msg::Decided {
+            change,
+            result: peek.approve(change).await,
+        },
+        Cmd::Reject(change) => Msg::Decided {
+            change,
+            result: peek.reject(change),
+        },
     }
 }
