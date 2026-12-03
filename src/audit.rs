@@ -47,6 +47,10 @@ pub enum Event<'a> {
         alias: &'a str,
         column: Option<&'a str>,
     },
+    Grant {
+        alias: &'a str,
+        agent: &'a str,
+    },
 }
 
 #[derive(Serialize)]

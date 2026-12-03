@@ -316,6 +316,12 @@ async fn agents_see_only_registered_readable_sheets() {
     assert!(f.book.calls().is_empty(), "denials never reach Google");
     let human = f.human().describe(&sheet(UNREGISTERED)).await.unwrap();
     assert_eq!(human.tabs[0].title, TabTitle::new("Other"));
+    f.configure("propose");
+    assert_eq!(
+        aliases(agent.list().unwrap()),
+        ["accounts"],
+        "propose includes read"
+    );
 }
 
 #[tokio::test]

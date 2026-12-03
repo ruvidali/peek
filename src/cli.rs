@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "peek",
     version,
-    about = "Browse and carefully edit Google Sheets. Agents read through MCP, never write.",
+    about = "Browse and carefully edit Google Sheets. Agents read through MCP and may propose \
+             edits, which reach a sheet only once you approve them.",
     after_help = "With no command, peek opens a picker of the registered spreadsheets."
 )]
 pub struct Cli {
@@ -74,8 +75,14 @@ enum SheetCommand {
         sheet: String,
         #[arg(long)]
         alias: String,
-        /// What agents may do with it
+        /// What agents may do with it: nothing, read it, or also propose edits you review
         #[arg(long, value_enum, default_value_t = AgentGrant::Read)]
+        agent: AgentGrant,
+    },
+    /// Choose what agents may do with a registered spreadsheet
+    Grant {
+        alias: String,
+        #[arg(value_enum)]
         agent: AgentGrant,
     },
     /// List registered spreadsheets and their column rules
@@ -88,15 +95,17 @@ enum SheetCommand {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum AgentGrant {
-    Read,
     None,
+    Read,
+    Propose,
 }
 
 impl From<AgentGrant> for Grant {
     fn from(g: AgentGrant) -> Self {
         match g {
-            AgentGrant::Read => Grant::Read,
             AgentGrant::None => Grant::None,
+            AgentGrant::Read => Grant::Read,
+            AgentGrant::Propose => Grant::Propose,
         }
     }
 }
@@ -120,6 +129,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             alias,
             agent,
         }) => add(&home, &sheet, &alias, agent.into()).await?,
+        Command::Sheet(SheetCommand::Grant { alias, agent }) => grant(&home, &alias, agent.into())?,
         Command::Sheet(SheetCommand::List) => list(&home)?,
         Command::Sheet(SheetCommand::Block { alias, column }) => {
             set_column(&home, &alias, &column, Rule::Block).await?;
@@ -228,13 +238,7 @@ async fn verify(home: &Home, sheet: &str) -> Result<(), CliError> {
     ));
     let registered = Config::load(home)?.by_id(&book.id).cloned();
     emit(&match registered {
-        Some(e) if e.agent == Grant::Read => {
-            format!("    registered as \"{}\": agents may read it", e.alias)
-        }
-        Some(e) => format!(
-            "    registered as \"{}\" with agent = \"none\": agents cannot see it",
-            e.alias
-        ),
+        Some(e) => format!("    registered as \"{}\": {}", e.alias, may(e.agent)),
         None => format!(
             "    not registered: agents cannot see it. Run `peek sheet add {} --alias <name>`",
             book.id
@@ -309,11 +313,7 @@ async fn add(home: &Home, sheet: &str, alias: &str, agent: Grant) -> Result<(), 
         SafeText::new(&book.title),
         book.tabs.len()
     ));
-    let may = match agent {
-        Grant::Read => "may read it",
-        Grant::None => "cannot see it (agent = \"none\")",
-    };
-    emit(&format!("ok  registered as \"{alias}\". Agents {may}"));
+    emit(&format!("ok  registered as \"{alias}\": {}", may(agent)));
     let blocked: Vec<String> = book
         .tabs
         .iter()
@@ -356,23 +356,63 @@ fn list(home: &Home) -> Result<(), CliError> {
         }
     };
     emit(&format!(
-        "{:<20} {:<6} {:<24} {:<24} id",
+        "{:<20} {:<7} {:<24} {:<24} id",
         "alias", "agent", "blocked", "unblocked"
     ));
     for s in config.sheets() {
-        let agent = match s.agent {
-            Grant::Read => "read",
-            Grant::None => "none",
-        };
         emit(&format!(
-            "{:<20} {agent:<6} {:<24} {:<24} {}",
+            "{:<20} {:<7} {:<24} {:<24} {}",
             s.alias.as_str(),
+            s.agent.as_str(),
             names(&s.blocked_columns),
             names(&s.unblocked_columns),
             s.id
         ));
     }
     Ok(())
+}
+
+/// What agents may do at `grant`, as said after "registered as".
+fn may(grant: Grant) -> &'static str {
+    match grant {
+        Grant::None => "agents cannot see it (agent = \"none\")",
+        Grant::Read => "agents may read it",
+        Grant::Propose => "agents may read it and propose edits, which wait for `peek review`",
+    }
+}
+
+fn grant(home: &Home, alias: &str, agent: Grant) -> Result<(), CliError> {
+    let alias = Alias::parse(alias)?;
+    at_terminal()?;
+    let mut config = Config::load(home)?;
+    let Some(entry) = config.by_alias_mut(&alias) else {
+        return Err(unknown_alias(&config, &alias));
+    };
+    entry.agent = agent;
+    let event = Event::Grant {
+        alias: alias.as_str(),
+        agent: agent.as_str(),
+    };
+    audit::record(&home.audit_path(), Who::Human, event)?;
+    config.save(home)?;
+    emit(&format!("ok  \"{alias}\": {}", may(agent)));
+    Ok(())
+}
+
+fn unknown_alias(config: &Config, alias: &Alias) -> CliError {
+    let all: Vec<_> = config
+        .sheets()
+        .iter()
+        .map(|s| s.alias.to_string())
+        .collect();
+    CliError::Usage(format!(
+        "no spreadsheet registered as \"{alias}\". Registered: {}",
+        if all.is_empty() {
+            "none".to_owned()
+        } else {
+            all.join(", ")
+        }
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -388,19 +428,7 @@ async fn set_column(home: &Home, alias: &str, column: &str, rule: Rule) -> Resul
     let human = at_terminal()?;
     let mut config = Config::load(home)?;
     let Some(id) = config.by_alias(&alias).map(|e| e.id.clone()) else {
-        let all: Vec<_> = config
-            .sheets()
-            .iter()
-            .map(|s| s.alias.to_string())
-            .collect();
-        return Err(CliError::Usage(format!(
-            "no spreadsheet registered as \"{alias}\". Registered: {}",
-            if all.is_empty() {
-                "none".to_owned()
-            } else {
-                all.join(", ")
-            }
-        )));
+        return Err(unknown_alias(&config, &alias));
     };
     let book = connect(home, human)?
         .describe(&SpreadsheetRef::Id(id))
@@ -631,6 +659,12 @@ mod tests {
             &[
                 "peek", "sheet", "add", "x", "--alias", "budget", "--agent", "none",
             ],
+            &[
+                "peek", "sheet", "add", "x", "--alias", "budget", "--agent", "propose",
+            ],
+            &["peek", "sheet", "grant", "budget", "propose"],
+            &["peek", "sheet", "grant", "budget", "read"],
+            &["peek", "sheet", "grant", "budget", "none"],
             &["peek", "sheet", "list"],
             &["peek", "sheet", "block", "budget", "Email"],
             &["peek", "sheet", "unblock", "budget", "Contact Status"],
@@ -649,6 +683,10 @@ mod tests {
                 "peek", "sheet", "add", "x", "--alias", "b", "--agent", "write"
             ])
             .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["peek", "sheet", "grant", "budget", "write"]).is_err(),
+            "there is no write grant"
         );
     }
 }

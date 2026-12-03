@@ -193,7 +193,7 @@ impl<P: Principal> Peek<P> {
         self.sheets.sent()
     }
 
-    /// Registered spreadsheets this principal may see. Agents see only `agent = "read"`.
+    /// Registered spreadsheets this principal may see. Agents see those at `read` or `propose`.
     pub fn list(&self) -> Result<Vec<Listed>, Error> {
         let config = Config::load(&self.home)?;
         let listed = config.sheets().iter().filter(|s| visible::<P>(s));
@@ -668,7 +668,7 @@ impl Peek<Human> {
 }
 
 fn visible<P: Principal>(sheet: &SheetEntry) -> bool {
-    P::KIND == PrincipalKind::Human || sheet.agent == Grant::Read
+    P::KIND == PrincipalKind::Human || sheet.agent >= Grant::Read
 }
 
 impl Workbook {
