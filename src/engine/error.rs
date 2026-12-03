@@ -1,5 +1,6 @@
 use super::gate::BlockReason;
-use super::model::{Alias, ColumnName, GridSize, TabTitle};
+use super::ledger::LedgerError;
+use super::model::{Alias, ColumnName, GridSize, ParseError, TabTitle};
 use super::query::OpName;
 use crate::audit::AuditError;
 use crate::auth::{AuthError, Scope, ServiceAccountEmail};
@@ -58,6 +59,48 @@ pub enum Error {
     #[error("this process holds a read-only scope and cannot write")]
     ReadOnly,
     #[error(
+        "agents may read {} but not propose edits to it. The user can allow that with \
+         `peek sheet grant {alias} propose`",
+        quoted(alias.as_str())
+    )]
+    ProposeNotGranted { alias: Alias },
+    #[error("the edit names no cells. Give every row at least one column and its value")]
+    EmptyEdit,
+    #[error("column named twice in one row: {}", quoted(column.as_str()))]
+    DuplicateColumn { column: ColumnName },
+    #[error("row 1 is the header row, which agents cannot edit. Data rows start at row 2")]
+    HeaderRow,
+    #[error("the edit changes nothing: the cells already hold these values")]
+    NoChange,
+    /// `column` is already quoted, or a column letter when the column has no header.
+    #[error(
+        "the edit spans {column}, which {why}, between {} and {}. Propose the columns on each \
+         side of it separately",
+        quoted(first.as_str()),
+        quoted(last.as_str())
+    )]
+    SpansUnwritable {
+        column: String,
+        why: &'static str,
+        first: ColumnName,
+        last: ColumnName,
+    },
+    #[error(
+        "the edit writes {cells} cells, more than the {limit} one proposal may. Split it into \
+         smaller proposals"
+    )]
+    TooManyCells { cells: u64, limit: u32 },
+    #[error(
+        "{limit} proposals on {} already wait for the user's review. Propose more once the user \
+         has reviewed them",
+        quoted(alias.as_str())
+    )]
+    TooManyPending { alias: Alias, limit: usize },
+    #[error("the note is {chars} characters, more than the {limit} allowed")]
+    NoteTooLong { chars: usize, limit: usize },
+    #[error("no proposal has that change_id. Proposals are kept for 14 days")]
+    UnknownProposal,
+    #[error(
         "the Google Sheets API is disabled in the service account's Cloud project. Enable it \
          under APIs & Services > Library > Google Sheets API, wait a minute, then retry"
     )]
@@ -85,6 +128,10 @@ pub enum Error {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Audit(#[from] AuditError),
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    #[error(transparent)]
+    Parse(#[from] ParseError),
 }
 
 fn api_hint(status: u16) -> &'static str {

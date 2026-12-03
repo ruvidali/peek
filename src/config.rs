@@ -42,6 +42,11 @@ impl Home {
         self.state.join("audit.jsonl")
     }
 
+    /// Where agents' proposals wait for a human. `engine::ledger` owns what is inside.
+    pub fn proposals_dir(&self) -> PathBuf {
+        self.state.join("proposals")
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

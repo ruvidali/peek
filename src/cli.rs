@@ -10,6 +10,7 @@ use crate::engine::model::{
 };
 use crate::engine::{Agent, BlockReason, ColumnAccess, Error, Human, Peek, Principal, Workbook};
 use crate::mcp::{self, ServeError};
+use crate::review::{self, Console};
 use crate::text::{SafeText, grouped};
 use crate::tui;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -43,8 +44,15 @@ enum Command {
     /// Register spreadsheets for agents and choose which columns they may read
     #[command(subcommand)]
     Sheet(SheetCommand),
-    /// Serve agents read-only tools over MCP on stdin and stdout. An MCP client starts this
-    Mcp,
+    /// Approve or reject the edits agents proposed, after reading each one's diff
+    Review,
+    /// Serve agents tools over MCP on stdin and stdout. An MCP client starts this
+    Mcp {
+        /// Serve the in-memory demo workbook, with no key and no network
+        #[cfg(feature = "demo")]
+        #[arg(long)]
+        demo: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -137,7 +145,16 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Sheet(SheetCommand::Unblock { alias, column }) => {
             set_column(&home, &alias, &column, Rule::Unblock).await?;
         }
-        Command::Mcp => {
+        Command::Review => {
+            let peek = connect(&home, at_terminal()?)?;
+            review::run(&peek, &mut Terminal).await?;
+        }
+        #[cfg(feature = "demo")]
+        Command::Mcp { demo: true } => {
+            let (peek, _home) = crate::demo::agent()?;
+            mcp::serve(Ok(peek)).await?;
+        }
+        Command::Mcp { .. } => {
             let peek = connect(&home, Agent).map_err(|e| {
                 eprintln!("peek: {e}. Serving tools that report it");
                 e.to_string()
@@ -153,6 +170,29 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 #[expect(clippy::disallowed_methods, reason = "the CLI's one stdout writer")]
 fn emit(text: &str) {
     let _ = writeln!(io::stdout().lock(), "{text}");
+}
+
+/// `peek review` at an interactive terminal, which `Human::at_terminal` proved stdout is.
+struct Terminal;
+
+impl Console for Terminal {
+    fn say(&mut self, line: &str) {
+        emit(line);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a prompt at the terminal Human::at_terminal proved stdout is"
+    )]
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        let mut out = io::stdout().lock();
+        let _ = write!(out, "{prompt}").and_then(|()| out.flush());
+        let mut answer = String::new();
+        match io::stdin().read_line(&mut answer) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(answer),
+        }
+    }
 }
 
 const GUIDE: &str = "\
@@ -500,7 +540,7 @@ async fn browse(home: &Home, sheet: Option<&str>) -> Result<(), CliError> {
     let human = at_terminal()?;
     #[cfg(feature = "demo")]
     if sheet == Some(crate::demo::ALIAS) {
-        let (peek, _home) = crate::demo::peek(human)?;
+        let (peek, _home) = crate::demo::human(human).await?;
         return tui::run(peek, sheet).await.map_err(CliError::Terminal);
     }
     let peek = connect(home, human)?;
@@ -669,6 +709,7 @@ mod tests {
             &["peek", "sheet", "block", "budget", "Email"],
             &["peek", "sheet", "unblock", "budget", "Contact Status"],
             &["peek", "mcp"],
+            &["peek", "review"],
             &["peek", "open", "budget"],
             &["peek"],
         ] {

@@ -2,6 +2,7 @@
 //! the sheet, so before any of it reaches a terminal or an agent's error line, every control
 //! character and bidi override is neutralized. One rule for every surface.
 
+use crate::engine::model::Cell;
 use std::fmt;
 
 /// Text with no control characters and no bidi overrides, so it can move no cursor, set no
@@ -41,6 +42,33 @@ pub fn quoted(raw: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A cell's value as a reviewer reads it, with text quoted so `5` and `"5"` read differently.
+/// `formula` shows text unquoted, as a formula is typed.
+pub fn literal(cell: &Cell, formula: bool) -> String {
+    match cell {
+        Cell::Empty => "(empty)".to_owned(),
+        Cell::Text(text) if formula => SafeText::new(text).to_string(),
+        Cell::Text(text) => quoted(text),
+        Cell::Number(n) => n.to_string(),
+        Cell::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+    }
+}
+
+/// Unix seconds as `2026-12-03 10:15 UTC`.
+pub fn when(unix: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(unix) {
+        Ok(t) => format!(
+            "{}-{:02}-{:02} {:02}:{:02} UTC",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute()
+        ),
+        Err(_) => format!("{unix} (Unix time)"),
+    }
 }
 
 /// `1204` as `1,204`.
@@ -101,6 +129,11 @@ mod tests {
         for (n, shown) in cases {
             assert_eq!(grouped(n), shown);
         }
+    }
+
+    #[test]
+    fn times_read_in_utc_to_the_minute() {
+        assert_eq!(when(1_796_292_900), "2026-12-03 10:15 UTC");
     }
 
     #[test]

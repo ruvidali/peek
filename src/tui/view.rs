@@ -4,7 +4,7 @@
 use super::app::{self, App, Banner, Book, Input, Modal, Picker, Screen, TabState, Typed};
 use crate::engine::model::{Cell, ColumnKind, WriteMode};
 use crate::engine::{ColumnAccess, Proposal, TabSummary};
-use crate::text::{SafeText, grouped, quoted};
+use crate::text::{SafeText, grouped, literal};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -459,17 +459,6 @@ fn meaning(input: &Input) -> String {
         Ok(Typed::Value(Cell::Bool(_))) => "TRUE or FALSE".to_owned(),
         Ok(Typed::Formula(_)) => "a formula, which Sheets evaluates".to_owned(),
         Err(e) => SafeText::new(&e.to_string()).to_string(),
-    }
-}
-
-/// A value in a diff, with text quoted so `5` and `"5"` read differently.
-fn literal(cell: &Cell, formula: bool) -> String {
-    match cell {
-        Cell::Empty => "(empty)".to_owned(),
-        Cell::Text(text) if formula => SafeText::new(text).to_string(),
-        Cell::Text(text) => quoted(text),
-        Cell::Number(n) => n.to_string(),
-        Cell::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
     }
 }
 

@@ -1,8 +1,12 @@
 //! The one way to read a sheet. The TUI and the MCP server each hold a `Peek<P>` and call
-//! these methods. Neither touches `backend`, `gate`, or `query`, which are private modules.
+//! these methods. Neither touches `backend`, `gate`, `query`, or `ledger`, which are private
+//! modules.
 //!
 //! Every method runs one spine: resolve the ref against a fresh read of `config.toml`, do the
 //! backend I/O, then hand what came back to pure functions.
+//!
+//! Only `Peek<Human>` writes to a sheet. `Peek<Agent>` may save a proposal to the ledger, and a
+//! human approves it through `Peek<Human>::approve`, which applies it with the human's token.
 
 mod a1;
 mod backend;
@@ -11,15 +15,17 @@ mod change;
 mod digest;
 mod error;
 mod gate;
+mod ledger;
 pub mod model;
 mod principal;
 mod query;
 #[cfg(test)]
 mod tests;
 
-pub use change::{Edit, Proposal};
+pub use change::{AgentEdit, ChangeId, Edit, NamedRow, Origin, Proposal};
 pub use error::Error;
 pub use gate::BlockReason;
+pub use ledger::Status;
 pub use principal::{Agent, Human, Principal};
 pub use query::{
     Counts, Cursor, Filter, FilterValue, Limit, OpName, Query, QueryResult, RowValues, RowsPage,
@@ -38,19 +44,27 @@ use cache::{Cache, Layout, SheetKey, SnapshotKey, Tab};
 use change::Check;
 use error::Hint;
 use gate::ColumnGate;
+use ledger::{Ledger, Outcome, Verdict};
 use model::{
     Alias, Block, Cell, CellRef, Col, ColumnKind, ColumnName, Columns, GridSize, Range, Rect, Row,
     RowCount, SpreadsheetId, SpreadsheetRef, TabId, TabTitle, WriteMode,
 };
 use principal::PrincipalKind;
 use query::{Plan, TabSnapshot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Data rows `describe` reads per tab. Past this, a tab's count is `AtLeast`.
 const SCAN_ROWS: u32 = 5_000;
 /// Data rows whose number formats decide whether a numeric column holds dates.
 const FORMAT_ROWS: u32 = 5;
+/// Cells one agent proposal may write, counting every cell of its target.
+const PROPOSAL_CELLS: u32 = 500;
+/// Pending agent proposals one sheet may hold, so a reviewer is never flooded.
+const PENDING_PER_SHEET: usize = 50;
+const NOTE_CHARS: usize = 500;
+/// The MCP client's name is cut to this, since only a reviewer reads it.
+const CLIENT_CHARS: usize = 64;
 
 pub struct Peek<P: Principal> {
     home: Home,
@@ -117,6 +131,46 @@ pub enum ApplyOutcome {
     Stale {
         current: Block,
     },
+}
+
+/// An agent's proposal as saved, and where it stands. Proposing a change that is already saved
+/// finds it, so `status` may be past pending.
+#[derive(Clone, Debug)]
+pub struct Proposed {
+    pub proposal: Proposal,
+    pub status: Status,
+    /// The name of each column the target spans that the agent may read.
+    pub names: HashMap<Col, ColumnName>,
+}
+
+/// What became of an agent's proposal.
+#[derive(Clone, Debug)]
+pub struct Tracked {
+    pub proposal: Proposal,
+    pub status: Status,
+    /// With `Stale` only: the target's cells now, in the columns the agent may read.
+    pub current: Option<Vec<CurrentCell>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurrentCell {
+    pub at: CellRef,
+    pub column: ColumnName,
+    pub value: Cell,
+}
+
+/// An agent's proposal that waits for a human.
+#[derive(Clone, Debug)]
+pub struct Review {
+    pub proposal: Proposal,
+    /// The sheet's registered alias, if it still has one.
+    pub alias: Option<Alias>,
+    /// Unix seconds.
+    pub proposed_at: i64,
+    /// The `peek mcp` process that proposed it.
+    pub pid: u32,
+    /// `Pending`, or `Approved` when an earlier approval's write did not finish.
+    pub status: Status,
 }
 
 /// What this principal may do with one resolved spreadsheet. An agent's access carries its
@@ -559,7 +613,378 @@ impl<P: Principal> Peek<P> {
     }
 }
 
+impl Peek<Agent> {
+    /// Whether any registered sheet lets agents propose, which is when the proposal tools are
+    /// offered. An unreadable registry offers none.
+    pub fn may_propose(&self) -> bool {
+        Config::load(&self.home).is_ok_and(|c| c.sheets().iter().any(|s| s.agent == Grant::Propose))
+    }
+
+    /// Reads the cells `edit` would change and saves the proposal for a human to review.
+    /// Writes nothing to the sheet: only `Peek<Human>::approve` can. Columns resolve through
+    /// the contact-column gate, so a blocked column cannot be named, and no blocked value is
+    /// ever requested. Proposing a change already saved finds it and returns its status.
+    pub async fn propose(
+        &self,
+        sheet: &SpreadsheetRef,
+        edit: AgentEdit,
+        note: Option<String>,
+        client: Option<String>,
+    ) -> Result<Proposed, Error> {
+        if let Some(chars) = note.as_ref().map(|n| n.chars().count())
+            && chars > NOTE_CHARS
+        {
+            return Err(Error::NoteTooLong {
+                chars,
+                limit: NOTE_CHARS,
+            });
+        }
+        let (id, access) = self.resolve(sheet)?;
+        let Access::Agent(entry) = &access else {
+            unreachable!("an agent resolves to agent access")
+        };
+        if entry.agent < Grant::Propose {
+            return Err(Error::ProposeNotGranted {
+                alias: entry.alias.clone(),
+            });
+        }
+        let ledger = Ledger::open(&self.home)?;
+        let now = now();
+        ledger.prune(now)?;
+        let waiting = ledger
+            .entries()?
+            .iter()
+            .filter(|e| *e.proposal.spreadsheet() == id && e.status(now) == Status::Pending)
+            .count();
+        if waiting >= PENDING_PER_SHEET {
+            return Err(Error::TooManyPending {
+                alias: entry.alias.clone(),
+                limit: PENDING_PER_SHEET,
+            });
+        }
+        let key = access.key(&id);
+        let layout = self.layout(&key, &access).await?;
+        let i = tab_index(layout.tabs.iter().map(|t| &t.meta.title), edit.tab())?;
+        let Tab { meta: tab, gate } = &layout.tabs[i];
+        let origin = Origin::Agent {
+            note,
+            client: client.map(|c| c.chars().take(CLIENT_CHARS).collect()),
+        };
+        let proposal = match edit {
+            AgentEdit::Update { row, rows, .. } => {
+                self.plan_update(&id, tab, gate, row, rows, origin).await?
+            }
+            AgentEdit::Append { rows, .. } => {
+                self.plan_append(&id, tab, gate, rows, origin).await?
+            }
+        };
+        if proposal.diff().is_empty() {
+            return Err(Error::NoChange);
+        }
+        let (sheet, range, change) = (
+            id.to_string(),
+            proposal.target().to_string(),
+            proposal.id().to_string(),
+        );
+        let event = Event::Propose {
+            sheet: &sheet,
+            range: &range,
+            change: &change,
+            cells: proposal.after().cell_count(),
+        };
+        audit::record(&self.home.audit_path(), Who::Agent, event)?;
+        let filed = ledger.file(&proposal, now)?;
+        let names = gate
+            .allowed()
+            .map(|c| (c.col(), c.name().clone()))
+            .collect();
+        Ok(Proposed {
+            status: filed.status(now),
+            proposal: filed.proposal,
+            names,
+        })
+    }
+
+    /// Rows from `row` down, spanning the leftmost to the rightmost named column. Every column
+    /// in the span must be one the agent may read, so the before it reads is complete.
+    async fn plan_update(
+        &self,
+        id: &SpreadsheetId,
+        tab: &TabMeta,
+        gate: &ColumnGate,
+        row: Row,
+        rows: Vec<NamedRow>,
+        origin: Origin,
+    ) -> Result<Proposal, Error> {
+        let rows = resolve_rows(gate, rows)?;
+        if row.0 == 0 {
+            return Err(Error::HeaderRow);
+        }
+        let cols = rows.iter().flatten().map(|(c, _)| c.col());
+        let (Some(left), Some(right)) = (cols.clone().min(), cols.max()) else {
+            return Err(Error::EmptyEdit);
+        };
+        let name = |col: Col| gate.columns().iter().find(|c| c.col == col);
+        for col in (left.0..=right.0).map(Col) {
+            if gate.allowed().any(|a| a.col() == col) {
+                continue;
+            }
+            let (column, why) = match name(col) {
+                Some(c) => (
+                    crate::text::quoted(c.name.as_str()),
+                    c.blocked
+                        .map_or("is not open to agents", BlockReason::explain),
+                ),
+                None => (format!("column {}", col.letters()), "has no header"),
+            };
+            let named = |col| name(col).map(|c| c.name.clone()).expect("a named column");
+            return Err(Error::SpansUnwritable {
+                column,
+                why,
+                first: named(left),
+                last: named(right),
+            });
+        }
+        let (height, width) = (rows.len() as u64, u64::from(right.0 - left.0 + 1));
+        within_cap(height * width)?;
+        let at = CellRef { row, col: left };
+        let target = target(tab, at, height as u32, width as u32)?;
+        let current = self
+            .sheets
+            .get(id, std::slice::from_ref(&target), Render::Formulas)
+            .await?
+            .pop()
+            .unwrap_or_default();
+        let mut after: Vec<Vec<Cell>> = Block::padded(&current, &target.rect)
+            .rows()
+            .map(<[Cell]>::to_vec)
+            .collect();
+        for (cells, named) in after.iter_mut().zip(rows) {
+            for (column, value) in named {
+                cells[(column.col().0 - left.0) as usize] = value;
+            }
+        }
+        let after = Block::from_rows(after)?;
+        Ok(Proposal::new(
+            id.clone(),
+            tab.id,
+            target,
+            &current,
+            after,
+            WriteMode::Raw,
+            origin,
+        ))
+    }
+
+    /// Rows below the last one any column the agent may read fills, from column A through the
+    /// last named column. The agent never reads a blocked column: the proposal's before says
+    /// the whole target is empty, and the human's apply checks that with its own read.
+    async fn plan_append(
+        &self,
+        id: &SpreadsheetId,
+        tab: &TabMeta,
+        gate: &ColumnGate,
+        rows: Vec<NamedRow>,
+        origin: Origin,
+    ) -> Result<Proposal, Error> {
+        let rows = resolve_rows(gate, rows)?;
+        let width = gate.columns().last().map_or(0, |c| c.col.0 + 1);
+        within_cap(rows.len() as u64 * u64::from(width))?;
+        let allowed = gate.allowed().map(|c| c.col());
+        let filled = self
+            .sheets
+            .extent(id, &runs(tab, allowed, 0..tab.grid.rows))
+            .await?;
+        let at = CellRef {
+            row: Row(filled.max(1)),
+            col: Col(0),
+        };
+        let target = target(tab, at, rows.len() as u32, width)?;
+        let after = rows
+            .into_iter()
+            .map(|named| {
+                let mut cells = vec![Cell::Empty; width as usize];
+                for (column, value) in named {
+                    cells[column.col().0 as usize] = value;
+                }
+                cells
+            })
+            .collect();
+        let after = Block::from_rows(after)?;
+        Ok(Proposal::new(
+            id.clone(),
+            tab.id,
+            target,
+            &[],
+            after,
+            WriteMode::Raw,
+            origin,
+        ))
+    }
+
+    /// The status of an agent's proposal on a sheet agents may still read. A stale one comes
+    /// with the target's cells now, read through the gate as of now.
+    pub async fn proposal(&self, change: ChangeId) -> Result<Tracked, Error> {
+        let entry = Ledger::open(&self.home)?
+            .get(change)?
+            .filter(|e| matches!(e.proposal.origin(), Origin::Agent { .. }))
+            .ok_or(Error::UnknownProposal)?;
+        let sheet = SpreadsheetRef::Id(entry.proposal.spreadsheet().clone());
+        let (id, access) = self.resolve(&sheet)?;
+        let status = entry.status(now());
+        let current = match status {
+            Status::Stale => Some(self.current(&id, &access, &entry.proposal).await?),
+            _ => None,
+        };
+        let (sheet, change) = (id.to_string(), change.to_string());
+        let event = Event::Track {
+            sheet: &sheet,
+            change: &change,
+            status: status.as_str(),
+        };
+        audit::record(&self.home.audit_path(), Who::Agent, event)?;
+        Ok(Tracked {
+            proposal: entry.proposal,
+            status,
+            current,
+        })
+    }
+
+    /// The proposal's target as it is now, in the columns the agent may read today.
+    async fn current(
+        &self,
+        id: &SpreadsheetId,
+        access: &Access,
+        proposal: &Proposal,
+    ) -> Result<Vec<CurrentCell>, Error> {
+        let layout = self.layout(&access.key(id), access).await?;
+        let Some(Tab { meta: tab, gate }) =
+            layout.tabs.iter().find(|t| t.meta.id == proposal.tab_id())
+        else {
+            return Ok(Vec::new());
+        };
+        let rect = proposal.target().rect;
+        let (top, left) = (rect.top_left(), rect.top_left().col.0);
+        let columns: Vec<_> = gate
+            .allowed()
+            .filter(|c| (left..left + rect.width()).contains(&c.col().0))
+            .collect();
+        let rows = top.row.0..top.row.0 + rect.height();
+        let ranges = runs(tab, columns.iter().map(|c| c.col()), rows.clone());
+        let read = self.read_columns(id, &[ranges]).await?.remove(0);
+        Ok(rows
+            .flat_map(|r| columns.iter().map(move |c| (r, c)))
+            .map(|(r, c)| CurrentCell {
+                at: CellRef {
+                    row: Row(r),
+                    col: c.col(),
+                },
+                column: c.name().clone(),
+                value: read
+                    .get(&c.col())
+                    .and_then(|cells| cells.get((r - top.row.0) as usize))
+                    .cloned()
+                    .unwrap_or(Cell::Empty),
+            })
+            .collect())
+    }
+}
+
 impl Peek<Human> {
+    /// Agents' proposals that wait for a human, oldest first: pending ones, and approved ones
+    /// whose write did not finish. Deletes what is past keeping first.
+    pub fn pending(&self) -> Result<Vec<Review>, Error> {
+        let ledger = Ledger::open(&self.home)?;
+        let now = now();
+        ledger.prune(now)?;
+        let config = Config::load(&self.home)?;
+        Ok(ledger
+            .entries()?
+            .into_iter()
+            .filter(|e| matches!(e.proposal.origin(), Origin::Agent { .. }))
+            .filter_map(|e| {
+                let status = e.status(now);
+                matches!(status, Status::Pending | Status::Approved).then(|| Review {
+                    alias: config
+                        .by_id(e.proposal.spreadsheet())
+                        .map(|s| s.alias.clone()),
+                    proposed_at: e.proposed_at,
+                    pid: e.pid,
+                    status,
+                    proposal: e.proposal,
+                })
+            })
+            .collect())
+    }
+
+    /// Approves an agent's proposal and applies it with this human's token, through the same
+    /// compare-and-set as a TUI edit. The approval is recorded before the write, so a rejection
+    /// from another surface can never land after the write went out. Approving one whose
+    /// earlier write did not finish retries it, which converges. Returns where it now stands.
+    pub async fn approve(&self, change: ChangeId) -> Result<Status, Error> {
+        let ledger = Ledger::open(&self.home)?;
+        let entry = ledger.get(change)?.ok_or(Error::UnknownProposal)?;
+        let proposal = &entry.proposal;
+        match entry.status(now()) {
+            Status::Pending => {
+                self.record_decision(proposal, Verdict::Approved)?;
+                if ledger.decide(change, Verdict::Approved, now())? == Verdict::Rejected {
+                    return Ok(Status::Rejected);
+                }
+            }
+            Status::Approved => {}
+            decided => return Ok(decided),
+        }
+        let outcome = match self.apply(proposal).await? {
+            ApplyOutcome::Applied { cells } => Outcome::Applied { cells },
+            ApplyOutcome::AlreadyApplied => Outcome::AlreadyApplied,
+            ApplyOutcome::Stale { .. } => Outcome::Stale,
+        };
+        ledger.record(change, outcome, now())?;
+        let status = ledger
+            .get(change)?
+            .map_or(Status::Approved, |e| e.status(now()));
+        let (sheet, change) = (proposal.spreadsheet().to_string(), change.to_string());
+        let event = Event::Outcome {
+            sheet: &sheet,
+            change: &change,
+            status: status.as_str(),
+        };
+        audit::record(&self.home.audit_path(), Who::Human, event)?;
+        Ok(status)
+    }
+
+    /// Rejects a pending proposal. Nothing is written. Returns where it now stands, which is
+    /// the other surface's decision if one decided first.
+    pub fn reject(&self, change: ChangeId) -> Result<Status, Error> {
+        let ledger = Ledger::open(&self.home)?;
+        let entry = ledger.get(change)?.ok_or(Error::UnknownProposal)?;
+        if entry.status(now()) != Status::Pending {
+            return Ok(entry.status(now()));
+        }
+        self.record_decision(&entry.proposal, Verdict::Rejected)?;
+        ledger.decide(change, Verdict::Rejected, now())?;
+        Ok(ledger
+            .get(change)?
+            .map_or(Status::Rejected, |e| e.status(now())))
+    }
+
+    fn record_decision(&self, proposal: &Proposal, verdict: Verdict) -> Result<(), Error> {
+        let (sheet, change) = (
+            proposal.spreadsheet().to_string(),
+            proposal.id().to_string(),
+        );
+        let event = Event::Decide {
+            sheet: &sheet,
+            change: &change,
+            verdict: match verdict {
+                Verdict::Approved => "approve",
+                Verdict::Rejected => "reject",
+            },
+        };
+        Ok(audit::record(&self.home.audit_path(), Who::Human, event)?)
+    }
+
     /// Reads the target and returns the exact before and after of every cell. Writes nothing.
     pub async fn propose(&self, sheet: &SpreadsheetRef, edit: Edit) -> Result<Proposal, Error> {
         let (id, _) = self.resolve(sheet)?;
@@ -580,28 +1005,22 @@ impl Peek<Human> {
                 (at, rows, WriteMode::Raw)
             }
         };
-        let target = Rect::new(at, after.height(), after.width())
-            .filter(|rect| tab.grid.contains(rect))
-            .map(|rect| Range {
-                tab: tab.title.clone(),
-                rect,
-            })
-            .ok_or_else(|| Error::OutsideGrid {
-                range: format!(
-                    "{}x{} cells at {at} on {}",
-                    after.height(),
-                    after.width(),
-                    crate::text::quoted(tab.title.as_str())
-                ),
-                grid: tab.grid,
-            })?;
+        let target = target(&tab, at, after.height(), after.width())?;
         let current = self
             .sheets
             .get(&id, std::slice::from_ref(&target), Render::Formulas)
             .await?
             .pop()
             .unwrap_or_default();
-        Ok(Proposal::new(id, tab.id, target, &current, after, mode))
+        Ok(Proposal::new(
+            id,
+            tab.id,
+            target,
+            &current,
+            after,
+            mode,
+            Origin::Human,
+        ))
     }
 
     /// Writes only while the target still holds the proposal's `before`. Safe to repeat: a
@@ -665,6 +1084,63 @@ impl Peek<Human> {
         };
         Ok(outcome)
     }
+}
+
+fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// `height` by `width` cells from `at`, refused when it reaches past the tab's grid.
+fn target(tab: &TabMeta, at: CellRef, height: u32, width: u32) -> Result<Range, Error> {
+    Rect::new(at, height, width)
+        .filter(|rect| tab.grid.contains(rect))
+        .map(|rect| Range {
+            tab: tab.title.clone(),
+            rect,
+        })
+        .ok_or_else(|| Error::OutsideGrid {
+            range: format!(
+                "{height}x{width} cells at {at} on {}",
+                crate::text::quoted(tab.title.as_str())
+            ),
+            grid: tab.grid,
+        })
+}
+
+fn within_cap(cells: u64) -> Result<(), Error> {
+    if cells > u64::from(PROPOSAL_CELLS) {
+        return Err(Error::TooManyCells {
+            cells,
+            limit: PROPOSAL_CELLS,
+        });
+    }
+    Ok(())
+}
+
+/// Each row's cells by the column `gate` resolves its name to. A blocked column is refused
+/// here, as every agent path refuses it, and so is a column named twice in one row.
+fn resolve_rows(
+    gate: &ColumnGate,
+    rows: Vec<NamedRow>,
+) -> Result<Vec<Vec<(gate::AllowedColumn, Cell)>>, Error> {
+    if rows.is_empty() || rows.iter().any(Vec::is_empty) {
+        return Err(Error::EmptyEdit);
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut resolved: Vec<(gate::AllowedColumn, Cell)> = Vec::new();
+            for (name, value) in row {
+                let column = gate.resolve(&name)?;
+                if resolved.iter().any(|(c, _)| c.col() == column.col()) {
+                    return Err(Error::DuplicateColumn {
+                        column: column.name().clone(),
+                    });
+                }
+                resolved.push((column, value));
+            }
+            Ok(resolved)
+        })
+        .collect()
 }
 
 fn visible<P: Principal>(sheet: &SheetEntry) -> bool {
