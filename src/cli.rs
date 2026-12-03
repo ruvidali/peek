@@ -559,8 +559,8 @@ fn at_terminal() -> Result<Human, CliError> {
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
     #[error(
-        "run this from an interactive terminal. It reads any shared sheet or changes what agents \
-         may see, so it is for humans only"
+        "run this from an interactive terminal. It reads any shared sheet, approves edits agents \
+         proposed, or changes what agents may see, so it is for humans only"
     )]
     NotATerminal,
     #[error("{0}")]

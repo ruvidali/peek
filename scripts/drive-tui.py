@@ -1,5 +1,6 @@
 """Drives `peek open demo` in a real pseudo-terminal, prints each screen, and checks that the
-terminal is restored on quit and on panic.
+terminal is restored on quit and on panic, and that the demo's two agent proposals can be
+approved and rejected from the review pane.
 
     cargo build --features demo
     uv run --with pyte==0.8.2 python scripts/drive-tui.py target/debug/peek
@@ -7,6 +8,7 @@ terminal is restored on quit and on panic.
 
 import fcntl
 import os
+import re
 import select
 import struct
 import subprocess
@@ -127,6 +129,35 @@ def browse(binary):
     )
 
 
+def review(binary):
+    s = Session(binary, "open", "demo")
+    s.wait_for("Accounts ·")
+    check("2 proposals to review (p)" in s.text(), "the status bar counts the demo's two proposals")
+    s.send("p")
+    s.wait_for("Proposal 1 of 2")
+    s.show("p opens the first proposal: its note tried to write the clipboard")
+    check("Customer paid in full\ufffd]52;c;ZXZpbA==\ufffd" in s.text(), "the agent's note shows inert")
+    check('C3     "Open"  ->  "Closed"' in s.text(), "the pane shows the diff")
+    s.send("y")
+    s.wait_for("wrote 1 cell")
+    s.show("y approves and writes it; the append is next")
+    check("Proposal 1 of 1" in s.text(), "the append is still waiting")
+    s.send("n")
+    s.wait_for("rejected. Nothing was written")
+    s.show("n rejects the append and the pane closes")
+    row = next((line for line in s.text().splitlines() if re.match(r"\s+3 Retail", line)), "")
+    check("Closed" in row, f"the grid reloaded with the approved value: {row.strip()!r}")
+    check("to review" not in s.text(), "nothing is left to review")
+    s.send("q")
+    code, restored = s.finish()
+    check(code == 0, f"q exits 0 (got {code})")
+    check(restored, "the terminal's termios settings match the ones before peek started")
+    check(
+        all(b not in s.raw for b in [b"\x1b]52", b"\x07"]),
+        "no OSC 52 sequence or BEL byte from the note ever reached the terminal",
+    )
+
+
 def panic(binary):
     s = Session(binary, "open", "demo")
     s.wait_for("Accounts ·")
@@ -142,17 +173,22 @@ def panic(binary):
 
 
 def no_tty(binary):
-    out = subprocess.run(
-        [binary, "open", "demo"], stdin=subprocess.DEVNULL, capture_output=True, text=True
-    )
-    print(f"--- peek open demo with no terminal: exit {out.returncode}")
-    print(out.stderr.strip())
-    check(out.returncode == 1 and "interactive terminal" in out.stderr, "without a TTY it refuses")
-    check(out.stdout == "", "and writes nothing to stdout")
+    for args in [["open", "demo"], ["review"]]:
+        out = subprocess.run(
+            [binary, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True
+        )
+        print(f"--- peek {' '.join(args)} with no terminal: exit {out.returncode}")
+        print(out.stderr.strip())
+        check(
+            out.returncode == 1 and "interactive terminal" in out.stderr,
+            f"peek {' '.join(args)} refuses without a TTY",
+        )
+        check(out.stdout == "", "and writes nothing to stdout")
 
 
 if __name__ == "__main__":
     binary = sys.argv[1]
     browse(binary)
+    review(binary)
     panic(binary)
     no_tty(binary)

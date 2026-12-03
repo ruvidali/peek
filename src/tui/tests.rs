@@ -12,8 +12,8 @@ use crate::engine::model::{
     SpreadsheetRef, TabId, TabTitle,
 };
 use crate::engine::{
-    Book, ColumnAccess, ColumnInfo, Cursor, Edit, Error, Human, Peek, RowValues, RowsPage,
-    TabSummary, Workbook,
+    Agent, AgentEdit, Book, ColumnAccess, ColumnInfo, Cursor, Edit, Error, Human, Peek, RowValues,
+    RowsPage, TabSummary, Workbook,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -93,12 +93,24 @@ struct Harness {
 impl Harness {
     /// Opens `open` the way `peek open <open>` does, and runs every command that follows.
     async fn open(book: Book, open: &str) -> Self {
+        Harness::after_proposals(book, open, Vec::new()).await
+    }
+
+    /// As `open`, once an agent has proposed `edits` to accounts, each with its note.
+    async fn after_proposals(book: Book, open: &str, edits: Vec<(AgentEdit, &str)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let grant = if edits.is_empty() { "read" } else { "propose" };
         write_config(
             dir.path(),
-            &format!("[[sheet]]\nalias = \"accounts\"\nid = \"{ID}\"\nagent = \"read\"\n"),
+            &format!("[[sheet]]\nalias = \"accounts\"\nid = \"{ID}\"\nagent = \"{grant}\"\n"),
         );
         let book = Arc::new(book);
+        let agent = Peek::with_memory(Home::at(dir.path()), book.clone(), Agent);
+        let accounts = SpreadsheetRef::parse("accounts").unwrap();
+        for (edit, note) in edits {
+            let note = Some(note.to_owned());
+            agent.propose(&accounts, edit, note, None).await.unwrap();
+        }
         let peek = Peek::with_memory(Home::at(dir.path()), book.clone(), Human::for_test());
         let (app, cmds) = App::start(peek.list(), Some(open), SIZE);
         let mut harness = Harness {
@@ -633,4 +645,107 @@ fn edits_propose_the_focused_cell() {
     assert_eq!(at.to_string(), "A3");
     assert_eq!(values.rows().next().unwrap(), &[Cell::from("e1!")]);
     assert!(matches!(book_of(&app).modal, Some(Modal::Proposing)));
+}
+
+/// An agent's edit setting Status on sheet row `row` of Accounts.
+fn status(row: u32, value: &str) -> AgentEdit {
+    AgentEdit::Update {
+        tab: TabTitle::new("Accounts"),
+        row: Row(row - 1),
+        rows: vec![vec![(ColumnName::new("Status"), Cell::from(value))]],
+    }
+}
+
+#[tokio::test]
+async fn the_status_bar_counts_proposals_and_p_shows_one_with_its_note_and_diff() {
+    let note = "Paid in full\u{1b}]52;c;ZXZpbA==\u{7}";
+    let mut h =
+        Harness::after_proposals(book(), "accounts", vec![(status(2, "Closed"), note)]).await;
+    let lines = h.screen();
+    assert!(
+        lines[10].contains("· 5 columns · 1 proposal to review (p) ·"),
+        "{}",
+        lines[10]
+    );
+    assert!(lines[11].contains("p proposals"), "{}", lines[11]);
+
+    h.press(KeyCode::Char('p')).await;
+    let lines = h.screen();
+    let shown = lines.join("\n");
+    for expected in [
+        " Proposal 1 of 1 · accounts ",
+        "'Accounts'!C2",
+        "  from an agent (peek mcp, pid ",
+        "  note from the agent, unverified: \"Paid in full\u{FFFD}]52;c;ZXZpbA==\u{FFFD}\"",
+        "    C2     \"Open\"  ->  \"Closed\"",
+    ] {
+        assert!(shown.contains(expected), "{expected:?} in\n{shown}");
+    }
+    assert!(
+        lines
+            .iter()
+            .flat_map(|l| l.chars())
+            .all(|c| !c.is_control())
+    );
+    assert!(lines[11].contains("y approve and write"), "{}", lines[11]);
+    assert!(h.puts().is_empty(), "nothing is written before y");
+
+    h.press(KeyCode::Char('y')).await;
+    assert_eq!(h.puts(), ["put 'Accounts'!C2"]);
+    assert!(
+        h.app.review.is_none(),
+        "the pane closes once nothing is left"
+    );
+    assert!(h.app.pending.is_empty());
+    let lines = h.screen();
+    assert_eq!(
+        lines[3], " 2 Litigation     -50 Closed ann@example.com 2024-01-01",
+        "the grid reloaded"
+    );
+    assert_eq!(lines[11], " wrote 1 cell to 'Accounts'!C2");
+    assert!(!lines[10].contains("proposal"), "{}", lines[10]);
+}
+
+#[tokio::test]
+async fn n_rejects_tab_moves_on_and_esc_closes_without_deciding() {
+    let edits = vec![
+        (status(2, "Closed"), "first"),
+        (status(3, "Open"), "second"),
+    ];
+    let mut h = Harness::after_proposals(book(), "accounts", edits).await;
+    h.press(KeyCode::Char('p')).await;
+    assert!(
+        h.screen()
+            .join("\n")
+            .contains(" Proposal 1 of 2 · accounts ")
+    );
+    h.press(KeyCode::Tab).await;
+    let shown = h.screen().join("\n");
+    assert!(shown.contains(" Proposal 2 of 2 · accounts "), "{shown}");
+    assert!(shown.contains("'Accounts'!C3"), "{shown}");
+    h.press(KeyCode::Char('n')).await;
+    let shown = h.screen().join("\n");
+    assert!(shown.contains(" Proposal 1 of 1 · accounts "), "{shown}");
+    assert!(shown.contains("'Accounts'!C2"), "{shown}");
+    assert_eq!(
+        h.app.banner,
+        Some(Banner::Info("rejected. Nothing was written".to_owned()))
+    );
+    h.press(KeyCode::Esc).await;
+    assert!(h.app.review.is_none());
+    assert!(h.puts().is_empty());
+    let left = h.peek.pending().unwrap();
+    assert_eq!(left.len(), 1, "Esc decided nothing");
+    assert_eq!(left[0].proposal.target().to_string(), "'Accounts'!C2");
+}
+
+#[tokio::test]
+async fn p_with_nothing_pending_says_so() {
+    let mut h = Harness::open(book(), "accounts").await;
+    h.press(KeyCode::Char('p')).await;
+    assert!(h.app.review.is_none());
+    assert_eq!(
+        h.app.banner,
+        Some(Banner::Info("No proposals wait for review".to_owned()))
+    );
 }

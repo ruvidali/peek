@@ -46,11 +46,11 @@ pub async fn run(peek: &Peek<Human>, console: &mut dyn Console) -> Result<(), Er
             };
             let said = match answer.trim().to_ascii_lowercase().as_str() {
                 "y" => match peek.approve(change).await {
-                    Ok(status) => decided(status, review),
+                    Ok(status) => format!("    {}", decided(status, review)),
                     Err(e) => format!("    error: {e}. Run peek review again to retry"),
                 },
                 "n" => match peek.reject(change) {
-                    Ok(status) => decided(status, review),
+                    Ok(status) => format!("    {}", decided(status, review)),
                     Err(e) => format!("    error: {e}"),
                 },
                 "s" | "" => "    skipped".to_owned(),
@@ -112,20 +112,21 @@ pub fn decided(status: Status, review: &Review) -> String {
     let target = SafeText::new(&review.proposal.target().to_string());
     match status {
         Status::Applied { cells } => {
-            format!("    wrote {} to {target}", count(cells as usize, "cell"))
+            format!("wrote {} to {target}", count(cells as usize, "cell"))
         }
-        Status::AlreadyApplied => "    the cells already held this. Nothing was written".to_owned(),
+        Status::AlreadyApplied => "the cells already held this. Nothing was written".to_owned(),
         Status::Stale => {
-            "    the cells changed after the agent proposed this. Nothing was written".to_owned()
+            "the cells changed after the agent proposed this. Nothing was written".to_owned()
         }
-        Status::Rejected => "    rejected. Nothing was written".to_owned(),
-        Status::Expired => "    expired before it was approved. Nothing was written".to_owned(),
-        Status::Approved => "    approved, but the write was not confirmed. Retry later".to_owned(),
-        Status::Pending => "    still pending".to_owned(),
+        Status::Rejected => "rejected. Nothing was written".to_owned(),
+        Status::Expired => "expired before it was approved. Nothing was written".to_owned(),
+        Status::Approved => "approved, but the write was not confirmed. Retry later".to_owned(),
+        Status::Pending => "still pending".to_owned(),
     }
 }
 
-fn sheet(review: &Review) -> String {
+/// The sheet's alias, or its id once it has none.
+pub fn sheet(review: &Review) -> String {
     review.alias.as_ref().map_or_else(
         || review.proposal.spreadsheet().to_string(),
         ToString::to_string,

@@ -4,7 +4,9 @@
 //! on exit, so a demo never touches the real ones.
 
 use crate::config::{Config, Grant, Home, SheetEntry};
-use crate::engine::model::{Alias, Cell, ColumnName, Row, SpreadsheetId, SpreadsheetRef, TabTitle};
+use crate::engine::model::{
+    Alias, Cell, ColumnName, GridSize, Row, SpreadsheetId, SpreadsheetRef, TabTitle,
+};
 use crate::engine::{Agent, AgentEdit, Book, Error, Human, Peek};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,8 +87,9 @@ fn id() -> SpreadsheetId {
     SpreadsheetId::parse(ID).expect("a literal spreadsheet id")
 }
 
-/// Accounts: 1,204 rows over two pages, an Email column agents cannot see, and dates in
-/// Opened. Notes: one cell that tries to write the clipboard and clear the screen.
+/// Accounts: 1,204 rows over two pages, an Email column agents cannot see, dates in Opened,
+/// and empty rows below the data for appends. Notes: one cell that tries to write the
+/// clipboard and clear the screen.
 fn workbook() -> Book {
     let id = &id();
     let t = Cell::from;
@@ -119,7 +122,15 @@ fn workbook() -> Book {
         ],
     ];
     Book::new()
-        .with_tab(id, "Accounts", accounts)
+        .with_grid(
+            id,
+            "Accounts",
+            accounts,
+            GridSize {
+                rows: 1 + ACCOUNTS + 100,
+                cols: 26,
+            },
+        )
         .with_date_columns(id, "Accounts", &[4])
         .with_tab(id, "Notes", notes)
 }
